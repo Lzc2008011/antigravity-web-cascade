@@ -40,9 +40,16 @@ flowchart TD
 - Clickable Beautify multi-pool dock with model selection, quota visibility, per-model status and connection probes.
 - Automatic cascade or strict model lock, with AI Studio search enabled by default.
 - Native Markdown rendering of relayed responses and image attachment passthrough.
-- Unlimited tool rounds by default, with graceful wrap-up within a 600-second hook budget.
+- Unlimited tool rounds by default, a 180-second single request timeout, one in-place retry for a pure timeout or transient disconnect, and graceful wrap-up within a 600-second hook budget.
 - Lightweight, anchor-verified Beautify repair after compatible updates.
 - One-command installation and manifest-based rollback.
+
+## Reliability improvements in v0.2.1
+
+- Distinguishes local RPH, RPM, account or model quota limits and real `Retry-After` values. Missing recovery times no longer produce a countdown.
+- Read-only commands and MCP queries do not participate in write-repeat detection. The first two duplicate writes receive a skip message; three consecutive repeats stop the turn.
+- Beautify probes merge in-flight requests and reuse results for 10 seconds. Cooldowns without a timestamp show their reason directly.
+- Strict lock mode returns promptly during a valid cooldown without sending a request. The manual Probe button still forces a new check.
 
 ## Requirements and installation
 
@@ -102,7 +109,20 @@ Run the offline test from the repository root. It uses a temporary directory and
 
 ```powershell
 node .\tests\test_mcp_bridge.mjs
+node .\tests\test_reliability.mjs
 ```
+
+## Troubleshooting
+
+### Gemini Web returns `ip_slot_full: rph limit reached`
+
+This means the local Gemini Web backend reached its per-IP hourly request cap. The account can still have quota. The defaults are 5 concurrent requests, 30 RPM and 80 RPH. In `@dorokuma/magpie-gemini-web` 0.23.0 or newer, adjust them in Magpie's options or use the official CLI:
+
+```powershell
+magpie plugin options @dorokuma/magpie-gemini-web '{"per_ip_concurrent":5,"per_ip_rpm":30,"per_ip_rph":180}'
+```
+
+The managed backend persists `per_ip_*` settings and hot-syncs them through its official admin API without a restart. The legacy unscoped `magpie-gemini-web` package does not recognize these options. Remove it in the Magpie plugin market and install the scoped package; existing backend data, accounts and credentials are preserved. With the legacy package, editing the config file usually requires a backend restart and can be overridden by the runtime settings stored in the database.
 
 ## Rollback
 

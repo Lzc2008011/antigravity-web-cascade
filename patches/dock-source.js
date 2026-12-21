@@ -9,7 +9,10 @@ const cascadeDockRuntime = (() => {
   const modelsUrl = 'http://127.0.0.1:3425/v1/models';
   const gatewayUrl = 'http://127.0.0.1:3425/v1/chat/completions';
   const modelTtlMs = 30_000;
+  const probeRecentMs = 10_000;
   const memory = new Map();
+  const inFlightProbes = new Map();
+  const recentProbes = new Map();
   const fallbackModels = {
     web: ['gemini-4-neon', 'gemini-4-hydrogen'],
     studio: [
@@ -321,7 +324,7 @@ const cascadeDockRuntime = (() => {
       } else if (probe?.status === 'cooldown') {
         state = '冷却中';
         cooling = true;
-        until = probe.until || quotaUntil;
+        until = probe.until || 0;
         probeMsg = probe.message || '冷却中';
       } else if (probe?.status === 'ok') {
         state = '可用';
@@ -408,101 +411,180 @@ const cascadeDockRuntime = (() => {
     };
   }
 
-  function retryAfterMs(value) {
+  function retryAfterMs(value, now = Date.now()) {
     const raw = String(value || '').trim();
     if (/^\d+$/.test(raw)) return Math.max(0, Number(raw) * 1000);
     const at = Date.parse(raw);
-    return Number.isFinite(at) ? Math.max(0, at - Date.now()) : 0;
+    return Number.isFinite(at) ? Math.max(0, at - now) : 0;
   }
 
-  function shortError(res, body) {
-    if (res?.status === 429) return '请求受限（HTTP 429）';
-    if (res?.status) return `网关返回 HTTP ${res.status}`;
+  function recoveryText(until) {
+    const date = new Date(Number(until));
+    if (!Number.isFinite(date.getTime())) return '';
+    const pad = (value) => String(value).padStart(2, '0');
+    return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+  }
+
+  function probeFailure(res, body, quotaUntil, now = Date.now()) {
     const raw = String(body || '');
-    if (/quota|resource_exhausted|insufficient/i.test(raw)) return '配额已耗尽';
-    return raw.replace(/\s+/g, ' ').trim().slice(0, 120) || '网络请求失败';
+    let payload = {};
+    const start = raw.indexOf('{');
+    if (start >= 0) {
+      try {
+        const parsed = JSON.parse(raw.slice(start));
+        if (parsed && typeof parsed === 'object') payload = parsed;
+      } catch {}
+    }
+    const nested = payload?.error && typeof payload.error === 'object' ? payload.error : {};
+    const code = String(nested.code || payload.code || '');
+    const type = String(nested.type || payload.type || '');
+    const detail = String(nested.message || (typeof payload.error === 'string' ? payload.error : '') || payload.message || payload.detail || '');
+    const lower = [raw, code, type, detail].join(' ').toLowerCase();
+    const delay = retryAfterMs(res?.headers?.get?.('retry-after') || '', now);
+    const realUntil = Math.max(delay > 0 ? now + delay : 0, Number(quotaUntil) > now ? Number(quotaUntil) : 0);
+    if (/ip_slot_full|rph\s+limit\s+reached|all\s+proxy\s+slots\s+full|per_ip_rph/i.test(lower)) {
+      return {
+        status: 'cooldown',
+        until: 0,
+        message: '本机 Gemini Web 后端单 IP 每小时请求上限已满（账号仍有余量），需等待过去 1 小时内的请求逐步释放，未切换模型',
+      };
+    }
+    if (/rpm\s+limit|per[\s_-]*minute\s+limit|per_ip_rpm/i.test(lower)) {
+      return {
+        status: 'cooldown',
+        until: realUntil,
+        message: '触发每分钟速率限制（RPM），请稍等约 1 分钟后重试',
+      };
+    }
+    if (/quota|usage\s+limit|insufficient[_\s-]*quota|resource_exhausted|resets?\s+in/i.test(lower)) {
+      if (realUntil) {
+        return {
+          status: 'cooldown',
+          until: realUntil,
+          message: `账号或模型配额已耗尽（预计 ${recoveryText(realUntil)} 恢复）`,
+        };
+      }
+      return {
+        status: 'cooldown',
+        until: 0,
+        message: '账号或模型配额受限（未返回精确恢复时间）',
+      };
+    }
+    if (res?.status === 429) {
+      return {
+        status: 'cooldown',
+        until: realUntil,
+        message: realUntil
+          ? `请求受限（预计 ${recoveryText(realUntil)} 恢复）`
+          : '请求受限（未返回精确恢复时间）',
+      };
+    }
+    if (res?.status) return { status: 'error', until: 0, message: `网关返回 HTTP ${res.status}` };
+    return {
+      status: 'error',
+      until: 0,
+      message: (detail || raw).replace(/\s+/g, ' ').trim().slice(0, 120) || '网络请求失败',
+    };
   }
 
-  async function probeModel(route, onTick, force = false) {
+  function probeModel(route, onTick, force = false) {
     const target = resolveModelId(route);
-    if (!target) return;
-    const cards = cached(quotaPath, readCards, {});
-    const modelName = target.replace(/^ai-studio\//, '');
-    const quotaUntil = route.provider === 'studio'
-      ? cooldownFor(cards['ai-studio'], modelName, Date.now())
-      : route.provider === 'web'
-        ? webCooldownUntil(cards['gemini-web'], Date.now())
-        : 0;
-    if (!force && quotaUntil) {
+    if (!target) return Promise.resolve(null);
+    if (inFlightProbes.has(target)) return inFlightProbes.get(target);
+    const tick = () => {
+      if (typeof onTick === 'function') onTick();
+    };
+    if (!force) {
+      const recent = recentProbes.get(target);
+      const elapsed = recent ? Date.now() - recent.at : Number.POSITIVE_INFINITY;
+      if (recent && elapsed >= 0 && elapsed < probeRecentMs) {
+        writeRoute({ ...route, probe: { ...recent.probe } });
+        tick();
+        return Promise.resolve(recent.probe);
+      }
+    }
+    const job = (async () => {
+      const cards = cached(quotaPath, readCards, {});
+      const modelName = target.replace(/^ai-studio\//, '');
+      const quotaUntil = route.provider === 'studio'
+        ? cooldownFor(cards['ai-studio'], modelName, Date.now())
+        : route.provider === 'web'
+          ? webCooldownUntil(cards['gemini-web'], Date.now())
+          : 0;
+      if (!force && quotaUntil) {
+        const probe = { status: 'cooldown', modelId: target, message: '冷却中', at: Date.now(), until: quotaUntil };
+        writeRoute({ ...route, probe });
+        tick();
+        return probe;
+      }
       writeRoute({
         ...route,
-        probe: { status: 'cooldown', modelId: target, message: '冷却中', at: Date.now(), until: quotaUntil },
+        probe: { status: 'probing', modelId: target, message: '测连中…', at: Date.now(), until: 0 },
       });
-      onTick();
-      return;
-    }
-    writeRoute({
-      ...route,
-      probe: { status: 'probing', modelId: target, message: '测连中…', at: Date.now(), until: 0 },
-    });
-    onTick();
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 15000);
-    let status = 'error';
-    let message = '';
-    let until = 0;
-    try {
-      const res = await fetch(gatewayUrl, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Client-Name': 'antigravity-web-cascade-dock-probe',
-        },
-        body: JSON.stringify({
-          model: target,
-          messages: [{ role: 'user', content: 'hi' }],
-          max_tokens: 4,
-          stream: false,
-        }),
-        signal: controller.signal,
-      });
-      const raw = await res.text();
-      if (res.ok) {
-        try {
-          const data = JSON.parse(raw);
-          if (Array.isArray(data?.choices) && data.choices.length) {
-            status = 'ok';
-            message = '已连通';
-          } else {
-            message = '响应缺少 choices';
+      tick();
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 15000);
+      let status = 'error';
+      let message = '';
+      let until = 0;
+      try {
+        const res = await fetch(gatewayUrl, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Client-Name': 'antigravity-web-cascade-dock-probe',
+          },
+          body: JSON.stringify({
+            model: target,
+            messages: [{ role: 'user', content: 'hi' }],
+            max_tokens: 4,
+            stream: false,
+          }),
+          signal: controller.signal,
+        });
+        const raw = await res.text();
+        if (res.ok) {
+          try {
+            const data = JSON.parse(raw);
+            if (Array.isArray(data?.choices) && data.choices.length) {
+              status = 'ok';
+              message = '已连通';
+            } else {
+              message = '响应缺少 choices';
+            }
+          } catch {
+            message = '响应不是有效 JSON';
           }
-        } catch {
-          message = '响应不是有效 JSON';
+        } else {
+          const freshCards = cached(quotaPath, readCards, {});
+          const freshUntil = route.provider === 'studio'
+            ? cooldownFor(freshCards['ai-studio'], modelName, Date.now())
+            : webCooldownUntil(freshCards['gemini-web'], Date.now());
+          const failure = probeFailure(res, raw, freshUntil, Date.now());
+          status = failure.status;
+          message = failure.message;
+          until = failure.until;
         }
-      } else if (res.status === 429 || /quota|resource_exhausted|insufficient/i.test(raw)) {
-        status = 'cooldown';
-        message = '冷却中';
-        const freshCards = cached(quotaPath, readCards, {});
-        const freshUntil = route.provider === 'studio'
-          ? cooldownFor(freshCards['ai-studio'], modelName, Date.now())
-          : webCooldownUntil(freshCards['gemini-web'], Date.now());
-        until = freshUntil ||
-          Date.now() + Math.max(15000, retryAfterMs(res.headers.get('retry-after')) || 300000);
-      } else {
-        message = shortError(res, raw);
+      } catch (err) {
+        message = err?.name === 'AbortError' ? '测连超时' : `连接失败：${String(err?.message || err).slice(0, 100)}`;
+      } finally {
+        clearTimeout(timer);
       }
-    } catch (err) {
-      message = err?.name === 'AbortError' ? '测连超时' : `连接失败：${String(err?.message || err).slice(0, 100)}`;
-    } finally {
-      clearTimeout(timer);
-    }
-    const latest = readRoute();
-    if (latest.mode !== 'locked' || resolveModelId(latest) !== target) return;
-    writeRoute({
-      ...latest,
-      probe: { status, modelId: target, message, at: Date.now(), until },
-    });
-    onTick();
+      const probe = { status, modelId: target, message, at: Date.now(), until };
+      recentProbes.set(target, { at: probe.at, probe: { ...probe } });
+      const latest = readRoute();
+      if (latest.mode === 'locked' && resolveModelId(latest) === target) {
+        writeRoute({ ...latest, probe });
+        tick();
+      }
+      return probe;
+    })();
+    inFlightProbes.set(target, job);
+    const clear = () => {
+      if (inFlightProbes.get(target) === job) inFlightProbes.delete(target);
+    };
+    job.then(clear, clear);
+    return job;
   }
 
   function selectModel(provider, model, onTick) {
@@ -558,6 +640,8 @@ const cascadeDockRuntime = (() => {
     refreshModels,
     readRoute,
     resolveModelId,
+    probeModel,
+    probeFailure,
   };
 })();
 

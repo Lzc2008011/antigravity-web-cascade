@@ -18,7 +18,7 @@ import { MCP_META_TOOLS, loadMcpBridgeConfig, createMcpBridgeSession } from './m
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 const CONFIG_PATH = join(__dirname, '..', 'web_cascade_config.json');
-const LOG_PATH = join(__dirname, 'web_cascade.log');
+const LOG_PATH = process.env.WEB_CASCADE_LOG_PATH || join(__dirname, 'web_cascade.log');
 const ROUTE_PATH = join(__dirname, 'cascade-route.json');
 const RUNTIME_HOME = process.env.WEB_CASCADE_HOME || homedir();
 const QUOTA_PATH = join(RUNTIME_HOME, '.config', 'magpie', 'quotas.json');
@@ -209,7 +209,8 @@ function loadConfig() {
     gatewayUrl: 'http://127.0.0.1:3425/v1/chat/completions',
     quotasUrl: 'http://127.0.0.1:3425/v1/magpie/quotas',
     model: 'group/neon-web-first',
-    timeoutMs: 120000,
+    timeoutMs: 180000,
+    timeoutRetries: 1,
     maxToolRounds: 8,
     maxHistoryMessages: 24,
     maxHistoryChars: 60000,
@@ -379,6 +380,225 @@ function formatRemaining(until, now = Date.now()) {
   if (days > 0) return `${days}天${hours ? hours + '小时' : ''}`;
   if (hours > 0) return `${hours}小时${mins ? mins + '分' : ''}`;
   return `${mins}分钟`;
+}
+
+function formatRecoveryTime(until) {
+  const date = new Date(Number(until));
+  if (!Number.isFinite(date.getTime())) return '';
+  const pad = value => String(value).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+export function parseRetryAfterMs(value, now = Date.now()) {
+  const raw = String(value ?? '').trim();
+  if (!raw) return 0;
+  if (/^\d+(?:\.\d+)?$/.test(raw)) return Math.max(0, Math.ceil(Number(raw) * 1000));
+  const at = Date.parse(raw);
+  return Number.isFinite(at) ? Math.max(0, at - now) : 0;
+}
+
+function parseErrorPayload(input) {
+  if (input?.payload && typeof input.payload === 'object') return input.payload;
+  const candidates = [input?.body, input?.rawBody, input?.error];
+  for (const candidate of candidates) {
+    const text = String(candidate || '').trim();
+    if (!text) continue;
+    const start = text.indexOf('{');
+    if (start < 0) continue;
+    try {
+      const parsed = JSON.parse(text.slice(start));
+      if (parsed && typeof parsed === 'object') return parsed;
+    } catch {}
+  }
+  return {};
+}
+
+function parseResetTimestamp(value) {
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return value > 10_000_000_000 ? value : value * 1000;
+  }
+  const parsed = Date.parse(String(value || ''));
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+export function classifyGatewayFailure(input = {}) {
+  const now = Number(input.now) || Date.now();
+  const status = Number(input.status) || 0;
+  const payload = parseErrorPayload(input);
+  const nested = payload?.error && typeof payload.error === 'object' ? payload.error : {};
+  const code = String(nested.code || payload.code || input.errorCode || '').trim();
+  const type = String(nested.type || payload.type || input.errorType || '').trim();
+  const detail = String(
+    nested.message ||
+    (typeof payload.error === 'string' ? payload.error : '') ||
+    payload.message ||
+    payload.detail ||
+    input.errorMessage ||
+    '',
+  ).trim();
+  const rawText = [
+    code, type, detail, input.error, input.body, input.rawBody,
+  ].filter(Boolean).join(' ');
+  const lower = rawText.toLowerCase();
+  const retryMs = parseRetryAfterMs(input.retry ?? input.retryAfter, now);
+  const retryUntil = retryMs > 0 ? now + retryMs : 0;
+  const resetCandidates = [
+    input.quotaUntil,
+    input.resetsAt,
+    payload?.resetsAt,
+    payload?.resetAt,
+    nested.resetsAt,
+    nested.resetAt,
+  ].map(parseResetTimestamp).filter(value => value > now);
+  const realUntil = Math.max(retryUntil, ...resetCandidates, 0);
+
+  if (/ip_slot_full|rph\s+limit\s+reached|all\s+proxy\s+slots\s+full|per_ip_rph/i.test(lower)) {
+    return {
+      kind: 'rph',
+      cooldown: true,
+      retryable: false,
+      until: 0,
+      message: '本机 Gemini Web 后端单 IP 每小时请求上限已满（账号仍有余量），需等待过去 1 小时内的请求逐步释放，未切换模型',
+      probeMessage: '本机 RPH 上限已满（等滚动小时释放）',
+    };
+  }
+  if (/rpm\s+limit|per[\s_-]*minute\s+limit|per_ip_rpm/i.test(lower)) {
+    return {
+      kind: 'rpm',
+      cooldown: true,
+      retryable: false,
+      until: realUntil,
+      message: '触发每分钟速率限制（RPM），请稍等约 1 分钟后重试',
+      probeMessage: '触发 RPM 每分钟速率限制（请稍等约 1 分钟后重试）',
+    };
+  }
+  if (/quota|usage\s+limit|insufficient[_\s-]*quota|resource_exhausted|resets?\s+in/i.test(lower)) {
+    if (realUntil && realUntil > now) {
+      const recovery = formatRecoveryTime(realUntil);
+      return {
+        kind: 'quota',
+        cooldown: true,
+        retryable: false,
+        until: realUntil,
+        message: `账号或模型配额已耗尽，预计 ${recovery} 恢复，未切换模型`,
+        probeMessage: `账号或模型配额已耗尽（预计 ${recovery} 恢复）`,
+      };
+    }
+    return {
+      kind: 'quota',
+      cooldown: true,
+      retryable: false,
+      until: 0,
+      message: '账号或模型配额已耗尽，受限（未返回精确恢复时间），未切换模型',
+      probeMessage: '账号或模型配额受限（未返回精确恢复时间）',
+    };
+  }
+  if (status === 429) {
+    if (realUntil && realUntil > now) {
+      const recovery = formatRecoveryTime(realUntil);
+      return {
+        kind: 'cooldown',
+        cooldown: true,
+        retryable: false,
+        until: realUntil,
+        message: `请求受限（HTTP 429），预计 ${recovery} 恢复，未切换模型`,
+        probeMessage: `请求受限（预计 ${recovery} 恢复）`,
+      };
+    }
+    return {
+      kind: 'cooldown',
+      cooldown: true,
+      retryable: false,
+      until: 0,
+      message: '请求受限（HTTP 429，未返回精确恢复时间），未切换模型',
+      probeMessage: '请求受限（未返回精确恢复时间）',
+    };
+  }
+  if (status === 0 && /^timeout$/i.test(String(input.error || '').trim())) {
+    return {
+      kind: 'timeout',
+      cooldown: false,
+      retryable: true,
+      until: 0,
+      message: '请求超时',
+      probeMessage: '请求超时',
+    };
+  }
+  if (status === 0 && /ECONNRESET|ECONNABORTED|ETIMEDOUT|EPIPE|UND_ERR_SOCKET|socket hang up|connection (?:was )?(?:reset|closed)|other side closed|terminated/i.test(rawText)) {
+    return {
+      kind: 'network',
+      cooldown: false,
+      retryable: true,
+      until: 0,
+      message: '瞬时连接断开',
+      probeMessage: '瞬时连接断开',
+    };
+  }
+  const clean = (detail || code || type || String(input.error || '网关不可达').replace(/^HTTP\s+\d+:\s*/i, ''))
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 240) || '网关不可达';
+  return {
+    kind: 'error',
+    cooldown: false,
+    retryable: false,
+    until: 0,
+    message: clean,
+    probeMessage: clean,
+  };
+}
+
+export function isRetryableGatewayFailure(result = {}) {
+  if ((Number(result.status) || 0) !== 0) return false;
+  const failure = classifyGatewayFailure(result);
+  return failure.retryable && !failure.cooldown && !['rph', 'rpm', 'quota'].includes(failure.kind);
+}
+
+const READ_ONLY_COMMAND_PATTERNS = [
+  /^(?:get-content|get-childitem|select-string|get-filehash|test-path)\b/i,
+  /^git\s+(?:status|log|diff)\b/i,
+  /^node(?:\.exe)?\s+--check\b/i,
+  /^magpie(?:\.exe)?\s+(?:quota|status|models|log)\b/i,
+  /^(?:rg|where(?:\.exe)?)\b/i,
+];
+
+export function isReadOnlyRunCommand(command) {
+  const text = String(command || '').trim();
+  if (!text || />|set-content|out-file|remove-item|copy-item|move-item|new-item|writealltext/i.test(text)) return false;
+  const segments = text
+    .split(/\r?\n|;|\|\||&&|\|/)
+    .map(part => part.trim())
+    .filter(Boolean);
+  return segments.length > 0 && segments.every(segment => READ_ONLY_COMMAND_PATTERNS.some(pattern => pattern.test(segment)));
+}
+
+export function isMutatingToolCall(name, args = {}) {
+  if (name === 'edit_file' || name === 'write_file') return true;
+  if (name === 'run_command') return !isReadOnlyRunCommand(args.command);
+  if (name === 'mcp_call_tool') {
+    const tool = String(args.tool || '').toLowerCase();
+    const readOnly = /(?:list|get|search|read|status|info|fetch|query|detail|context|check|models|threads|unread|stats|diff)/i.test(tool);
+    const mutating = /(?:write|edit|delete|create|update|send|run|kill|stop)/i.test(tool);
+    return !readOnly || mutating;
+  }
+  return false;
+}
+
+export function evaluateRepeatedAction({ mutation = false, repeated = false, signature = '', state = null } = {}) {
+  if (!mutation || !repeated) {
+    return { blocked: false, abort: false, message: '', state: { signature: '', count: 0 } };
+  }
+  const count = state?.signature === signature ? Number(state.count || 0) + 1 : 1;
+  const nextState = { signature, count };
+  if (count >= 3) {
+    return { blocked: true, abort: true, message: '连续重复写操作达到 3 次，已中止本轮', state: nextState };
+  }
+  return {
+    blocked: true,
+    abort: false,
+    message: '与本轮已执行写操作完全相同，已跳过重复执行，请检查当前结果或调整方案继续',
+    state: nextState,
+  };
 }
 
 function updateLockedProbe(expectedModelId, status, message, until = 0) {
@@ -624,7 +844,7 @@ export async function executeMcpTool(session, name, args, until) {
 
 async function callMagpieOnce(messages, cfg, useTools) {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), Math.max(1000, Number(cfg.timeoutMs) || 120000));
+  const timer = setTimeout(() => controller.abort(), Math.max(1000, Number(cfg.timeoutMs) || 180000));
 
   const body = {
     model: cfg.model,
@@ -638,7 +858,7 @@ async function callMagpieOnce(messages, cfg, useTools) {
   }
 
   try {
-    const res = await fetch(cfg.gatewayUrl, {
+    const res = await (cfg.fetch || fetch)(cfg.gatewayUrl, {
       redirect:'error',
       method: 'POST',
       headers: {
@@ -651,7 +871,19 @@ async function callMagpieOnce(messages, cfg, useTools) {
 
     const rawText = await res.text();
     if (!res.ok) {
-      return { ok: false, status: res.status, retry:res.headers.get("retry-after"), error: `HTTP ${res.status}: ${rawText.slice(0, 240)}` };
+      let payload = null;
+      try {
+        const parsed = JSON.parse(rawText);
+        if (parsed && typeof parsed === 'object') payload = parsed;
+      } catch {}
+      return {
+        ok: false,
+        status: res.status,
+        retry: res.headers.get('retry-after') || '',
+        error: `HTTP ${res.status}: ${rawText.slice(0, 1000)}`,
+        body: rawText.slice(0, 4000),
+        payload,
+      };
     }
 
     let data;
@@ -673,7 +905,12 @@ async function callMagpieOnce(messages, cfg, useTools) {
       servedModel: (res.headers.get('x-magpie-model') || data?.model || cfg.model || '').trim(),
     };
   } catch (err) {
-    return { ok: false, status: 0, error: err?.name === 'AbortError' ? 'timeout' : String(err?.message || err) };
+    const detail = err?.cause?.code || err?.cause?.message || '';
+    return {
+      ok: false,
+      status: 0,
+      error: err?.name === 'AbortError' ? 'timeout' : `${String(err?.message || err)}${detail ? `: ${detail}` : ''}`,
+    };
   } finally {
     clearTimeout(timer);
   }
@@ -697,10 +934,6 @@ function paused(key) {
 function pause(key, delay) {
   try { writeFileSync(pauseFile(key),String(Date.now()+delay),'utf8'); } catch {}
 }
-function waitAfter(value) {
-  const d = /^\d+$/.test(value||'') ? Number(value)*1000 : Date.parse(value)-Date.now();
-  return Math.max(15000,Math.min(d>0?d:120000,3600000));
-}
 function cleanHistory(text) {
   return String(text || '').replace(/\s*<\/SYSTEM_MESSAGE>\s*$/i,'')
     .replace(/^(?:⚡\s*外部池(?:优先)?响应（[^\n]+|【接力 · [^】\n]+】)\s*/u,'').trim();
@@ -708,7 +941,7 @@ function cleanHistory(text) {
 function malformed(text) {
   return /(?:^|\n)\s*(?:\x60{3}\s*tool[_-]?calls?\b|<tool_call>|tool_call\s*\n\s*\{|(?:\x60{3}(?:json)?\s*)?\{\s*"(?:tool_calls?|name)"\s*:\s*(?:\[|\{|"(?:run_command|read_file|edit_file|write_file|list_dir|mcp_list_tools|mcp_call_tool)"))/i.test(text);
 }
-async function runExternalCascadeLoop(initialMessages,cfg,baseCwd,routeState) {
+export async function runExternalCascadeLoop(initialMessages,cfg,baseCwd,routeState) {
   const messages = [...initialMessages], executedTools = [], effects = [];
   const hasMax = cfg.maxToolRounds !== undefined && cfg.maxToolRounds !== null && cfg.maxToolRounds !== '';
   const rawMax = hasMax ? Number(cfg.maxToolRounds) : 8;
@@ -718,25 +951,43 @@ async function runExternalCascadeLoop(initialMessages,cfg,baseCwd,routeState) {
   const activeMembers = strictLocked
     ? [{ key: modelParts(lockedModel).provider, model: lockedModel, label: modelDisplayName(lockedModel) }]
     : autoMembers(routeState.search !== false);
-  const stop = error => ({
+  const stop = (error, detail = {}) => ({
     ok: false,
     error,
     executedTools,
     effects,
     strictFailure: strictLocked,
     modelId: lockedModel,
+    ...detail,
   });
   const until=Date.now()+560000;
   const historyTag = ' conv=' + cfg.cid;
   const mcpSession = mcpBridgeEnabled(cfg) ? createMcpBridgeSession(cfg.mcpBridgeRuntime) : null;
   const allowedToolNames = new Set([...LOCAL_TOOLS, ...(mcpSession ? MCP_META_TOOLS : [])].map(t => t.function.name));
   try {
+  if (strictLocked && routeState.probe?.modelId === lockedModel && routeState.probe?.status === 'cooldown' && Number(routeState.probe?.until) > Date.now()) {
+    const message = String(routeState.probe.message || '当前锁定模型仍在冷却期内，未切换模型');
+    return stop(message, {
+      status: 429,
+      preflightCooldown: true,
+      failure: {
+        kind: 'cooldown',
+        cooldown: true,
+        retryable: false,
+        until: Number(routeState.probe.until),
+        message,
+        probeMessage: message,
+      },
+    });
+  }
   for(const provider of activeMembers){
     if(!strictLocked&&(paused(provider.key)||quotaCooldownUntil(provider.model)>Date.now())) {
       logLine('skip cooldown '+provider.key+' model='+provider.model+historyTag);
       continue;
     }
     logLine('request '+provider.key+historyTag);
+    let retries = 0;
+    let repeatState = { signature: '', count: 0 };
     for(;;){
       const left=until-Date.now();
       if(left<6000) return stop('turn deadline');
@@ -746,18 +997,30 @@ async function runExternalCascadeLoop(initialMessages,cfg,baseCwd,routeState) {
         ?'本轮即将达到超时上限。停止请求工具，只用自然语言交代已完成和未完成的工作，不要输出工具指令。'
         :'本轮工具次数已满。停止请求工具，只用自然语言交代已完成和未完成的工作，不要输出工具指令。';
       const callMessages=finalize?[...messages,{role:'user',content:finalizePrompt}]:messages;
-      const params={...cfg,model:provider.model,timeoutMs:Math.min(cfg.timeoutMs||90000,left-1500)};
+      const params={...cfg,model:provider.model,timeoutMs:Math.min(cfg.timeoutMs||180000,left-1500)};
       const res=await callMagpieOnce(callMessages,params,!finalize);
       if(!res.ok){
-        logLine('unavailable '+provider.key+' model='+provider.model+' status='+res.status+historyTag);
+        const failure = classifyGatewayFailure({
+          ...res,
+          now: Date.now(),
+          quotaUntil: quotaCooldownUntil(provider.model),
+        });
+        const retryLimit = Math.max(0, Math.floor(Number(cfg.timeoutRetries ?? 1)));
+        if (isRetryableGatewayFailure(res) && retries < retryLimit && until - Date.now() > 6000) {
+          retries++;
+          logLine(`retry same model=${provider.model} attempt=${retries} reason=${failure.kind}${historyTag}`);
+          continue;
+        }
+        logLine('unavailable '+provider.key+' model='+provider.model+' status='+res.status+' kind='+failure.kind+historyTag);
         if(strictLocked) {
           return {
-            ...stop(res.error || `HTTP ${res.status || 0}`),
+            ...stop(failure.message),
             status: res.status || 0,
             retry: res.retry || '',
+            failure,
           };
         }
-        if(res.status===429 || /quota.exhausted|resource_exhausted|insufficient.quota/i.test(res.error||'')) pause(provider.key,waitAfter(res.retry));
+        if (failure.cooldown && failure.until > Date.now()) pause(provider.key, failure.until - Date.now());
         break;
       }
       const msg=res.message, calls=Array.isArray(msg.tool_calls)?msg.tool_calls:[];
@@ -792,8 +1055,17 @@ async function runExternalCascadeLoop(initialMessages,cfg,baseCwd,routeState) {
       for(const {tc,fn,args} of parsed){
         if(Date.now()+ (fn==='run_command'?49000:fn==='mcp_call_tool'?8000:6000)>until)return stop('tool deadline');
         const signature=fn+JSON.stringify(args);
-        const mutation=['edit_file','write_file','run_command','mcp_call_tool'].includes(fn);
-        if(mutation&&executedTools.includes(signature))return stop('repeated action');
+        const mutation=isMutatingToolCall(fn,args);
+        const repeated=mutation&&executedTools.includes(signature);
+        if (repeated) {
+          const decision = evaluateRepeatedAction({ mutation, repeated, signature, state: repeatState });
+          repeatState = decision.state;
+          if (decision.abort) return stop('repeated action');
+          messages.push({ role: 'tool', tool_call_id: tc.id, name: fn, content: decision.message });
+          logLine('tool duplicate skipped '+fn+historyTag);
+          continue;
+        }
+        repeatState = { signature: '', count: 0 };
         let output;
         if(fn==='mcp_list_tools'||fn==='mcp_call_tool'){
           try {
@@ -1008,25 +1280,18 @@ async function main() {
   if (!result.ok && routeState.mode === 'locked') {
     const targetModel = result.modelId || resolveLockedModel(routeState);
     const quotaUntil = quotaCooldownUntil(targetModel);
-    const quotaLike = result.status === 429 ||
-      /quota.exhausted|resource_exhausted|insufficient.quota|429/i.test(String(result.error || ''));
-    const isCooldown = quotaUntil > Date.now() || quotaLike;
-    const until = isCooldown
-      ? quotaUntil || Date.now() + waitAfter(result.retry || '')
-      : 0;
-    const cleanReason = String(result.error || '网关不可达或请求超时')
-      .replace(/^HTTP\s+\d+:\s*/i, '')
-      .replace(/\s+/g, ' ')
-      .trim()
-      .slice(0, 160) || '网关不可达或请求超时';
-    const probeMessage = isCooldown
-      ? '冷却中' + (until ? ' · ' + formatRemaining(until) : '')
-      : cleanReason;
-    const failureDetail = isCooldown
-      ? `冷却或限流${until ? '，预计 ' + formatRemaining(until) + ' 后恢复' : ''}`
-      : cleanReason;
+    const failure = result.failure || classifyGatewayFailure({
+      status: result.status,
+      retry: result.retry,
+      error: result.error,
+      quotaUntil,
+    });
+    const isCooldown = Boolean(failure.cooldown);
+    const until = isCooldown && failure.until > Date.now() ? failure.until : 0;
+    const probeMessage = failure.probeMessage || failure.message || result.error || '网关不可达或请求超时';
+    const failureDetail = failure.message || probeMessage;
     updateLockedProbe(targetModel, isCooldown ? 'cooldown' : 'error', probeMessage, until);
-    logLine(`locked unavailable model=${targetModel} status=${isCooldown ? 'cooldown' : 'error'} reason=${cleanReason} conv=${cfg.cid}`);
+    logLine(`locked unavailable model=${targetModel} status=${isCooldown ? 'cooldown' : 'error'} kind=${failure.kind} until=${until} conv=${cfg.cid}`);
     const payload = EXTERNAL_REPLY_PREFIX +
       '【接力 · 锁定模型不可用】\n\n' +
       `当前锁定模型 **${modelDisplayName(targetModel)}** 调用失败（${failureDetail}）。已按严格锁定策略中止，未自动切换到其他模型。\n\n` +

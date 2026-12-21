@@ -1,3 +1,15 @@
+    const wcProbeStatusLabel=(probe,reset='')=>{
+      const message=String(probe?.message||'').trim();
+      if(probe?.status==='probing')return message||'测连中…';
+      if(probe?.status==='cooldown')return message&&message!=='冷却中'?message:'冷却中'+reset;
+      return '连接失败：'+String(message||'未知原因').replace(/^连接失败：?/,'');
+    };
+    const wcModelStateLabel=(model,reset='')=>{
+      if(model.state==='冷却中')return model.until?'冷却 · '+reset:model.probeMsg||'冷却中';
+      if(model.state==='测连中')return '测连中…';
+      if(model.state==='不可用')return '连接失败';
+      return model.state||'待核对';
+    };
 
     const wcTitle=(key,name,aside,tip='')=>'<div class="hd wc-pool'+(current===key?' wc-active':'')+'" title="'+escHtml(tip)+'"><div class="hd-left"><i class="wc-dot"></i>'+name+'</div>'+aside+'</div>';
     const wcBars=(slots)=>slots.map(w=>{
@@ -15,11 +27,8 @@
     const searchToggle='<button type="button" class="wc-search-toggle'+(routeSearch?' on':'')+'" data-wc-act="toggle-search" aria-pressed="'+routeSearch+'" title="AI Studio 请求使用联网搜索模型">联网</button>';
     const studioRows=(studio.models||[]).map(model=>{
       const selected=lockedStudio&&routeModel===model.id;
-      const cooling=model.state==='冷却中';
-      const failed=model.state==='不可用';
-      const probing=model.state==='测连中';
-      const stateText=cooling&&model.until?'冷却 · '+fmtDockReset(new Date(model.until).toISOString()):probing?'测连中…':failed?'连接失败':model.state||'待核对';
-      const tone=cooling||probing?'wc-amber':failed?'wc-red':'wc-ready';
+      const stateText=wcModelStateLabel(model,model.until?fmtDockReset(new Date(model.until).toISOString()):'');
+      const tone=model.state==='冷却中'||model.state==='测连中'?'wc-amber':model.state==='不可用'?'wc-red':'wc-ready';
       const tip='AI Studio · '+model.label+' · '+stateText+(model.probeMsg?' · '+model.probeMsg:'');
       return '<button type="button" class="q-row wc-studio-row'+(selected?' on':'')+' '+tone+'" data-wc-act="select-model" data-wc-provider="studio" data-wc-model="'+escHtml(model.id)+'" aria-pressed="'+selected+'" title="'+escHtml(tip)+'">'+
         '<div class="q-top"><span class="q-lbl wc-model-name"><i class="wc-model-dot"></i>'+escHtml(model.label)+'</span><span class="wc-model-state">'+escHtml(stateText)+'</span></div>'+
@@ -34,7 +43,7 @@
     let probeMessage='';
     if(probeAlert){
       const reset=probe.status==='cooldown'&&probe.until?' · '+fmtDockReset(new Date(probe.until).toISOString()):'';
-      const label=probe.status==='probing'?(probe.message||'测连中…'):probe.status==='cooldown'?'冷却中'+reset:'连接失败：'+String(probe.message||'未知原因').replace(/^连接失败：?/,'');
+      const label=wcProbeStatusLabel(probe,reset);
       probeMessage='<div class="wc-probe-msg wc-probe-'+probe.status+'" role="status">'+escHtml(label)+'</div>';
     }
     const nativeHeader='<div class="hd wc-pool'+(lockedNative?' wc-active':'')+'" title="反重力原生额度。点击“原生剩余”切回原生直通；右侧标签只改变额度显示。">'+

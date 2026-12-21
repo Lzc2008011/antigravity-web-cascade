@@ -181,8 +181,17 @@ try {
 
 try {
   if (-not $nodeCmd) { throw "Missing Node" }
-  $patchDir = Join-Path (Split-Path -Parent $PSScriptRoot) "patches"
-  $raw = & node (Join-Path $PSScriptRoot "beautify_patch.mjs") --apply --dry-run --hub-dir $HubDir --patch-dir $patchDir 2>$null
+  $patcher = @(
+    (Join-Path $PSScriptRoot "beautify_patch.mjs"),
+    (Join-Path $PSScriptRoot "beautify_guard\beautify_patch.mjs")
+  ) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+  $patchDir = @(
+    (Join-Path (Split-Path -Parent $PSScriptRoot) "patches"),
+    (Join-Path $PSScriptRoot "patches"),
+    (Join-Path $PSScriptRoot "beautify_guard\patches")
+  ) | Where-Object { Test-Path -LiteralPath (Join-Path $_ "dock-source.js") -PathType Leaf } | Select-Object -First 1
+  if (-not $patcher -or -not $patchDir) { throw "Missing Beautify patcher or patches" }
+  $raw = & node $patcher --apply --dry-run --hub-dir $HubDir --patch-dir $patchDir 2>$null
   $nodeExit = $LASTEXITCODE
   $result = ($raw | Out-String) | ConvertFrom-Json
   switch ($result.status) {
