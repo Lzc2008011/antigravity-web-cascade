@@ -1,8 +1,18 @@
-﻿# Antigravity Web Cascade
+# Antigravity Web Cascade
 
 [English](README_EN.md) · MIT License
 
 基于 Antigravity、Magpie 与 agy-beautify 的开源扩展，将 Gemini Web、Google AI Studio 和 Antigravity 原生模型接入同一个对话工作流。通过本地 Hook 接力路由和 Beautify 左下角控制台，实现模型选择、额度查看、连接探测与原生对话渲染。
+
+## 界面预览
+
+![主对话界面总览](assets/ui-overview.png)
+
+原生 Markdown 渲染与左下角控制台联动。
+
+<img src="assets/dock-expanded.png" alt="展开后的多池控制台" width="220">
+
+展开后的控制台展示 Gemini Web 额度、AI Studio 模型横框与联网开关，以及原生剩余直通。
 
 ## 架构
 
@@ -63,6 +73,16 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install.ps1
 | `-ConfigRoot`、`-HubDir`、`-BackupRoot` | 指定安装、插件及备份目录 |
 
 安装后重新打开 Antigravity 窗口，展开左下角 Beautify 控制台。
+
+## 环境自检
+
+安装后可检查运行环境、Hook 注册、配置、自动修复素材、Magpie 网关及 Beautify 补丁兼容性：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\doctor.ps1
+```
+
+自检仅执行读取和补丁 dry-run。有 FAIL 时退出码为 1，其余情况为 0。
 
 ## 使用
 
