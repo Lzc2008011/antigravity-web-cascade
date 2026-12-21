@@ -24,6 +24,19 @@
     const lockedNative=routeMode==='native'||routeProvider==='native';
     const current=lockedStudio?'studio':lockedWeb?'web':lockedNative?'native':'';
     const routeLabel=modelLabel(routeModel);
+    const studioModels=studio.models||[];
+    const studioReady=studioModels.filter(m=>m.state==='可用').length;
+    const studioSummary=(()=>{
+      if(studioReady)return lockedStudio
+        ?routeLabel+(routeSearch?' (联网)':' (未联网)')
+        :studioReady+'/'+studioModels.length+' 可用';
+      if(studioModels.some(m=>m.state==='测连中'))return '测连中…';
+      if(!studioModels.length||studioModels.some(m=>!['冷却中','不可用'].includes(m.state)))return '待核对';
+      const now=Date.now();
+      if(!studioModels.every(m=>m.state==='冷却中'&&Number.isFinite(m.until)&&m.until>now))return '无可用';
+      const first=Math.min(...studioModels.map(m=>m.until));
+      return '无可用 ('+fmtDockReset(new Date(first).toISOString()).split(' · ')[0]+')';
+    })();
     const routeWithSearch=lockedStudio&&routeSearch?' (联网)':'';
     const routeModeLabel=wc.enabled===false?'接力已关':lockedNative?'原生直通':routeMode==='locked'?'已锁':'自动接力';
     const autoName=lastRoute?.label||(lastRoute?.key==='studio'?'AI Studio':lastRoute?.key==='web'?'Gemini Web':lastRoute?.key==='native'?'反重力原生':'Web → Studio → 原生');
@@ -45,7 +58,12 @@
         el.onclick=event=>{
           event.stopPropagation();
           const act=el.getAttribute('data-wc-act');
-          if(act==='select-model')invokeSidecar({action:'cascadeSelectModel',provider:el.getAttribute('data-wc-provider'),model:el.getAttribute('data-wc-model')||undefined});
+          if(act==='toggle-studio'){
+            wcStudioCollapsed=!wcStudioCollapsed;
+            el.setAttribute('aria-expanded',String(!wcStudioCollapsed));
+            root.getElementById('wcStudioBody').hidden=wcStudioCollapsed;
+          }
+          else if(act==='select-model')invokeSidecar({action:'cascadeSelectModel',provider:el.getAttribute('data-wc-provider'),model:el.getAttribute('data-wc-model')||undefined});
           else if(act==='auto')invokeSidecar({action:'cascadeSetAuto'});
           else if(act==='probe')invokeSidecar({action:'cascadeProbe'});
           else if(act==='toggle-search')invokeSidecar({action:'cascadeToggleSearch'});

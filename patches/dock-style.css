@@ -21,6 +21,12 @@
         .wc-pill:hover,.wc-search-toggle:hover {border-color:var(--wc-color);color:var(--wc-color)}
         .wc-pill.on,.wc-search-toggle.on {color:var(--wc-color);border-color:color-mix(in srgb,var(--wc-color) 55%,transparent);background:WC_FILL}
         .wc-search-toggle {flex-shrink:0;padding:1.5px 7px}
+        .wc-pool .wc-studio-toggle {flex:1;gap:0;border:0;border-radius:7px;background:transparent;padding:2px 4px;cursor:pointer;white-space:nowrap;font-family:inherit;line-height:16px}
+        .wc-studio-toggle:hover {background:WC_FILL;color:var(--wc-color)}
+        .wc-studio-toggle::before {content:"▸";margin-right:5px;font-size:13px}
+        .wc-studio-toggle[aria-expanded="true"]::before {content:"▾"}
+        .wc-summary {overflow:hidden;text-overflow:ellipsis;white-space:pre;color:WC_SUB;font-weight:600}
+        .wc-studio-toggle[aria-expanded="true"] .wc-summary,.wc-studio-toggle[aria-expanded="false"] + .wc-search-toggle {display:none}
         .wc-studio-row {display:block;width:100%;box-sizing:border-box;padding:6px 7px 5px;border:1px solid color-mix(in srgb,currentColor 10%,transparent);border-radius:8px;background:transparent;color:inherit;text-align:left;font:inherit;cursor:pointer}
         .wc-studio-row:hover {border-color:color-mix(in srgb,var(--wc-color) 40%,transparent);background:WC_FILL}
         .wc-studio-row.on {border-color:color-mix(in srgb,var(--wc-color) 72%,transparent);background:WC_FILL;box-shadow:0 0 0 1px color-mix(in srgb,var(--wc-color) 18%,transparent)}

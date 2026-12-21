@@ -12,7 +12,9 @@ Native Markdown rendering with the bottom-left control dock.
 
 <img src="assets/dock-expanded.png" alt="Expanded multi-pool dock" width="220">
 
-The expanded dock shows Gemini Web quotas, AI Studio model rows and search toggle, and native passthrough.
+In v0.2.3, AI Studio starts collapsed. Its single line shows the available count, the locked model and search status, or that no models are available. Click ▸ to reveal Neon, Hydrogen, Helium and the search toggle. Click ▾ to collapse. Polling preserves your choice while Web and native quotas stay visible.
+
+If you already have an older dock, restore the clean files for your Beautify version before installing. The patcher will not overlay an older dock.
 
 ## Architecture
 

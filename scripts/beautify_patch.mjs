@@ -137,6 +137,7 @@ export function inspectBeautifyFiles(hubDir = DEFAULT_HUB_DIR) {
     inj.includes('${cascadeRows}') &&
     inj.includes('${wcMini}') &&
     inj.includes('data-wc-act="select-model"') &&
+    inj.includes('data-wc-act="toggle-studio"') &&
     inj.includes('bindCascadeDockActions(shadow);');
   const dockServer =
     srv.includes('cascadeDock: cascadeDockSnapshot(cleanCid),') &&
@@ -191,19 +192,23 @@ function patchInjectorDock(source, dockUi, dockStyle, dockMarkup) {
     if (!hasV2) {
       throw new Error('legacy dock patch detected in injector.mjs; restore the clean upstream baseline before applying v2');
     }
+    if (!source.includes('data-wc-act="toggle-studio"')) {
+      throw new Error('older dock detected; restore the clean Beautify baseline before applying the collapsible dock');
+    }
     return { content: source, changed: false };
   }
   if (hasRows !== hasMini) {
     throw new Error('partial dock patch detected in injector.mjs');
   }
-  let i = source;
+  // Keep the disclosure local to this runtime, outside the polling render.
+  let i = replaceOnce(source, '  let lastDockSig =', '  let wcStudioCollapsed = true;\n  let lastDockSig =', 'injector.dock.state');
   const markEol = i.includes('pickPrimaryReset(quotas);\r\n    const resetCompact') ? '\r\n' : '\n';
   const mark = `    const soonestReset = pickPrimaryReset(quotas);${markEol}    const resetCompact`;
   i = replaceOnce(i, mark, `${dockUi}\n${mark}`, 'injector.dock.ui');
   i = replaceOnce(
     i,
     ':${winSig}:${resetCompact}',
-    ':${winSig}:${resetCompact}:${JSON.stringify(wc)}:${JSON.stringify(wc.routeState||{})}:${JSON.stringify(wc.probe||{})}',
+    ':${winSig}:${resetCompact}:${studioSummary}:${JSON.stringify(wc)}:${JSON.stringify(wc.routeState||{})}:${JSON.stringify(wc.probe||{})}',
     'injector.dock.sig',
   );
   const css = dockStyle

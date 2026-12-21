@@ -12,7 +12,9 @@
 
 <img src="assets/dock-expanded.png" alt="展开后的多池控制台" width="220">
 
-展开后的控制台展示 Gemini Web 额度、AI Studio 模型横框与联网开关，以及原生剩余直通。
+从 v0.2.3 起，AI Studio 默认收成一行，显示可用数量、锁定模型与联网状态，或「无可用」。点击 ▸ 展开 Neon、Hydrogen、Helium 和联网开关，再点 ▾ 收起。轮询刷新会保留当前选择，Gemini Web 额度和原生剩余区始终可见。
+
+已有旧版控制台时，先用对应版本的干净 Beautify 文件恢复插件基线，再运行安装器。补丁不会叠加到旧面板上。
 
 ## 架构
 

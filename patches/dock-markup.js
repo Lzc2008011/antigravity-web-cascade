@@ -25,7 +25,10 @@
       return '<button type="button" class="wc-pill'+(selected?' on':'')+'" data-wc-act="select-model" data-wc-provider="web" data-wc-model="'+escHtml(model.id)+'" aria-pressed="'+selected+'" title="锁定 Gemini Web · '+escHtml(model.label)+'">'+escHtml(model.label)+'</button>';
     }).join('')+'</div>';
     const searchToggle='<button type="button" class="wc-search-toggle'+(routeSearch?' on':'')+'" data-wc-act="toggle-search" aria-pressed="'+routeSearch+'" title="AI Studio 请求使用联网搜索模型">联网</button>';
-    const studioRows=(studio.models||[]).map(model=>{
+    const studioHeader='<div class="hd wc-pool'+(lockedStudio?' wc-active':'')+'">'+
+      '<button type="button" class="hd-left wc-studio-toggle" data-wc-act="toggle-studio" aria-controls="wcStudioBody" aria-expanded="'+!wcStudioCollapsed+'" title="点击展开或收起 AI Studio · '+escHtml(studioSummary)+'">'+
+      '<span>AI Studio</span><span class="wc-summary"> · '+escHtml(studioSummary)+'</span></button>'+searchToggle+'</div>';
+    const studioRows=studioModels.map(model=>{
       const selected=lockedStudio&&routeModel===model.id;
       const stateText=wcModelStateLabel(model,model.until?fmtDockReset(new Date(model.until).toISOString()):'');
       const tone=model.state==='冷却中'||model.state==='测连中'?'wc-amber':model.state==='不可用'?'wc-red':'wc-ready';
@@ -54,7 +57,6 @@
       wcTitle('web','Gemini Web','<span class="wc-note'+(web.retry||web.stale?' wc-alert':'')+'">'+escHtml(webHint)+'</span>','Magpie 最近同步 '+(timeText(web.at)||'未知')+'，百分比为真实剩余量')+
       wcBars(web.slots||[])+webPills+
       '<div class="div"></div>'+
-      wcTitle('studio','AI Studio',searchToggle,'AI Studio 各模型独立冷却；不显示或推算不存在的剩余百分比')+
-      studioRows+studioUsage+
+      studioHeader+'<div id="wcStudioBody"'+(wcStudioCollapsed?' hidden':'')+'>'+studioRows+studioUsage+'</div>'+
       '<div class="div"></div>'+
       nativeHeader;
