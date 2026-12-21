@@ -1,0 +1,14 @@
+{
+  "mode": "auto",
+  "provider": "web",
+  "model": "gemini-4-neon",
+  "search": true,
+  "updatedAt": 0,
+  "probe": {
+    "status": "idle",
+    "modelId": "",
+    "message": "",
+    "at": 0,
+    "until": 0
+  }
+}

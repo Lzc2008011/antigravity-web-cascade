@@ -1,0 +1,23 @@
+{
+  "enabled": true,
+  "mode": "smart",
+  "displayMode": "native_markdown",
+  "gatewayUrl": "http://127.0.0.1:3425/v1/chat/completions",
+  "quotasUrl": "http://127.0.0.1:3425/v1/magpie/quotas",
+  "model": "group/neon-web-first",
+  "timeoutMs": 90000,
+  "maxToolRounds": 0,
+  "maxHistoryMessages": 64,
+  "maxHistoryChars": 96000,
+  "showSourceBadge": true,
+  "enableLocalTools": true,
+  "autoRepairBeautify": true,
+  "systemPrompt": "你在 Antigravity 的当前对话中直接回答用户。根据历史自然续接，使用用户的语言和 Markdown。只在用户明确要求时使用提供的本地工具，工具调用必须走结构化协议，禁止在正文输出工具请求。不得自行改动路由、插件、凭据和权限。不要把计划说成已经执行。只有必要时简要交代工具结果。",
+  "nativePrefixes": [
+    "/native",
+    "/原生",
+    "@native",
+    "!native"
+  ],
+  "nativeToolKeywords": []
+}

@@ -1,0 +1,16 @@
+# Generated local state and third-party installation files
+node_modules/
+backups/
+snapshot/
+injector.mjs
+server.mjs
+*.log
+*.tmp
+*.lock
+.env
+.env.*
+hooks.json
+web_cascade_config.json
+cascade-route.json
+beautify-*-manifest.json
+restore-manifest.json

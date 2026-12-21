@@ -1,0 +1,51 @@
+
+    const wcTitle=(key,name,aside,tip='')=>'<div class="hd wc-pool'+(current===key?' wc-active':'')+'" title="'+escHtml(tip)+'"><div class="hd-left"><i class="wc-dot"></i>'+name+'</div>'+aside+'</div>';
+    const wcBars=(slots)=>slots.map(w=>{
+      const reset=fmtDockReset(w.resetTime),tone=w.pct<=20?'#dc6753':w.pct<=50?'#d3912c':'var(--wc-color)';
+      const pct=Math.min(100,Math.max(0,Number(w.pct)||0));
+      return '<div class="q-row" title="'+escHtml('Gemini Web · '+w.label+'剩余 '+pct+'% '+(w.resetTime?fmtResetTime(w.resetTime,false):''))+'">'+
+        '<div class="q-top"><span class="q-lbl">'+escHtml(w.label)+'<b class="q-pct">'+pct+'%</b></span><span class="q-rst">'+escHtml(reset||'—')+'</span></div>'+
+        '<div class="q-bar"><i style="width:'+pct+'%;background:'+tone+'"></i></div></div>';
+    }).join('');
+    const webHint=web.retry?'重试 '+timeText(web.retry):!web.slots?.length?'暂缺数据':web.stale?'缓存 '+timeText(web.at):'剩余';
+    const webPills='<div class="wc-pills">'+(web.models||[]).map(model=>{
+      const selected=lockedWeb&&routeModel===model.id;
+      return '<button type="button" class="wc-pill'+(selected?' on':'')+'" data-wc-act="select-model" data-wc-provider="web" data-wc-model="'+escHtml(model.id)+'" aria-pressed="'+selected+'" title="锁定 Gemini Web · '+escHtml(model.label)+'">'+escHtml(model.label)+'</button>';
+    }).join('')+'</div>';
+    const searchToggle='<button type="button" class="wc-search-toggle'+(routeSearch?' on':'')+'" data-wc-act="toggle-search" aria-pressed="'+routeSearch+'" title="AI Studio 请求使用联网搜索模型">联网</button>';
+    const studioRows=(studio.models||[]).map(model=>{
+      const selected=lockedStudio&&routeModel===model.id;
+      const cooling=model.state==='冷却中';
+      const failed=model.state==='不可用';
+      const probing=model.state==='测连中';
+      const stateText=cooling&&model.until?'冷却 · '+fmtDockReset(new Date(model.until).toISOString()):probing?'测连中…':failed?'连接失败':model.state||'待核对';
+      const tone=cooling||probing?'wc-amber':failed?'wc-red':'wc-ready';
+      const tip='AI Studio · '+model.label+' · '+stateText+(model.probeMsg?' · '+model.probeMsg:'');
+      return '<button type="button" class="q-row wc-studio-row'+(selected?' on':'')+' '+tone+'" data-wc-act="select-model" data-wc-provider="studio" data-wc-model="'+escHtml(model.id)+'" aria-pressed="'+selected+'" title="'+escHtml(tip)+'">'+
+        '<div class="q-top"><span class="q-lbl wc-model-name"><i class="wc-model-dot"></i>'+escHtml(model.label)+'</span><span class="wc-model-state">'+escHtml(stateText)+'</span></div>'+
+        '<div class="q-bar wc-model-bar"><i style="width:'+(model.state==='可用'?'100':'0')+'%"></i></div></button>';
+    }).join('');
+    const studioUsage='<div class="wc-usage">今日 '+escHtml(studio.usage||'—')+(studio.usage?' tokens':'用量未返回')+'</div>';
+    const routeActions=routeMode==='locked'
+      ?'<div class="wc-route-acts"><button type="button" class="wc-act" data-wc-act="probe">测连</button><button type="button" class="wc-act" data-wc-act="auto">自动</button></div>'
+      :lockedNative
+        ?'<div class="wc-route-acts"><button type="button" class="wc-act" data-wc-act="auto">自动</button></div>'
+        :'';
+    let probeMessage='';
+    if(probeAlert){
+      const reset=probe.status==='cooldown'&&probe.until?' · '+fmtDockReset(new Date(probe.until).toISOString()):'';
+      const label=probe.status==='probing'?(probe.message||'测连中…'):probe.status==='cooldown'?'冷却中'+reset:'连接失败：'+String(probe.message||'未知原因').replace(/^连接失败：?/,'');
+      probeMessage='<div class="wc-probe-msg wc-probe-'+probe.status+'" role="status">'+escHtml(label)+'</div>';
+    }
+    const nativeHeader='<div class="hd wc-pool'+(lockedNative?' wc-active':'')+'" title="反重力原生额度。点击“原生剩余”切回原生直通；右侧标签只改变额度显示。">'+
+      '<button type="button" class="wc-native-btn" data-wc-act="select-model" data-wc-provider="native" aria-pressed="'+lockedNative+'"><i class="wc-dot"></i>原生剩余</button>'+poolTabsHtml+'</div>';
+    const cascadeRows=
+      '<div class="wc-route" title="'+routeTitle+'"><div class="wc-route-main"><span>'+routeModeLabel+'</span><strong>'+escHtml(routeName)+'</strong></div>'+routeActions+'</div>'+
+      probeMessage+
+      wcTitle('web','Gemini Web','<span class="wc-note'+(web.retry||web.stale?' wc-alert':'')+'">'+escHtml(webHint)+'</span>','Magpie 最近同步 '+(timeText(web.at)||'未知')+'，百分比为真实剩余量')+
+      wcBars(web.slots||[])+webPills+
+      '<div class="div"></div>'+
+      wcTitle('studio','AI Studio',searchToggle,'AI Studio 各模型独立冷却；不显示或推算不存在的剩余百分比')+
+      studioRows+studioUsage+
+      '<div class="div"></div>'+
+      nativeHeader;

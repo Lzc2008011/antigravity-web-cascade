@@ -1,0 +1,12 @@
+{
+  "web-cascade-router": {
+    "enabled": true,
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node \"%USERPROFILE%/.gemini/config/scripts/web_cascade_hook.mjs\"",
+        "timeout": 600
+      }
+    ]
+  }
+}
