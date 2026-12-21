@@ -3,6 +3,7 @@
     const routeState=wc.routeState||{};
     const lastRoute=wc.lastRoute||wc.route||null;
     const web=wc.web||{}, studio=wc.studio||{};
+    const proxyStatus=wc.proxyStatus||null;
     const routeMode=routeState.mode||'auto';
     const routeProvider=routeState.provider||'web';
     const routeModel=routeState.model||'gemini-4-neon';
@@ -53,6 +54,23 @@
     );
     const probeAlert=probeRelevant&&['probing','cooldown','error'].includes(probe.status);
     const wcMiniAlert=probeAlert&&['cooldown','error'].includes(probe.status);
+    const syncCascadeProxyCountdown=root=>{
+      if(wcProxyTimer){clearInterval(wcProxyTimer);wcProxyTimer=0;}
+      if(!proxyStatus?.inCooldown||!(Number(proxyStatus.cooldownUntil)>Date.now()))return;
+      let refreshed=false;
+      const paint=()=>{
+        const left=Math.max(0,Math.ceil((Number(proxyStatus.cooldownUntil)-Date.now())/1000));
+        const node=root.querySelector('[data-wc-proxy-countdown]');
+        if(node)node.textContent='剩 '+left+'s';
+        if(left===0&&!refreshed){
+          refreshed=true;
+          if(wcProxyTimer){clearInterval(wcProxyTimer);wcProxyTimer=0;}
+          invokeSidecar({action:'refreshTelemetry'});
+        }
+      };
+      paint();
+      if(!refreshed)wcProxyTimer=setInterval(paint,1000);
+    };
     const bindCascadeDockActions=root=>{
       for(const el of root.querySelectorAll('[data-wc-act]')){
         el.onclick=event=>{
@@ -67,6 +85,20 @@
           else if(act==='auto')invokeSidecar({action:'cascadeSetAuto'});
           else if(act==='probe')invokeSidecar({action:'cascadeProbe'});
           else if(act==='toggle-search')invokeSidecar({action:'cascadeToggleSearch'});
+          else if(act==='reset-proxy'){
+            el.disabled=true;
+            el.textContent='重置中…';
+            invokeSidecarAsync({action:'cascadeResetProxy'},12000).then(result=>{
+              if(!result?.ok)throw new Error('reset failed');
+              el.textContent='已重置';
+              showToast('已重置',false);
+              invokeSidecar({action:'refreshTelemetry'});
+            }).catch(()=>{
+              el.disabled=false;
+              el.textContent='重置代理';
+              showToast('重置代理失败，请稍后重试',true);
+            });
+          }
         };
       }
     };

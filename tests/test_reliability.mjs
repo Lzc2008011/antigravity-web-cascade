@@ -19,6 +19,9 @@ process.env.WEB_CASCADE_LOG_PATH = join(testHome, 'hook.log');
 const hook = await import('../src/web_cascade_hook.mjs');
 const {
   classifyGatewayFailure,
+  classifyGatewayFailureLive,
+  computeProxyCooldown,
+  queryLocalProxyStatus,
   sanitizeToolOutputForProvider,
   isRetryableGatewayFailure,
   isMutatingToolCall,
@@ -32,6 +35,7 @@ function response(status, body, headers = {}) {
     status,
     headers: { get: name => headers[String(name).toLowerCase()] || '' },
     async text() { return typeof body === 'string' ? body : JSON.stringify(body); },
+    async json() { return typeof body === 'string' ? JSON.parse(body) : body; },
   };
 }
 
@@ -41,6 +45,7 @@ function responseHeaders(values = {}) {
     status: 200,
     headers: { get: name => values[String(name).toLowerCase()] || '' },
     async text() { return '{"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]}'; },
+    async json() { return { choices: [{ message: { content: 'ok' }, finish_reason: 'stop' }] }; },
   };
 }
 
@@ -79,6 +84,12 @@ function loadDockRuntime(root, fetchImpl, clock) {
     fetchImpl,
     StubDate,
   );
+}
+
+function writeAdminFixture(root) {
+  const dataDir = join(root, '.local', 'share', 'magpie-gemini-web');
+  mkdirSync(dataDir, { recursive: true });
+  writeFileSync(join(dataDir, 'secrets.json'), JSON.stringify({ adminToken: 'fixture-test-value' }));
 }
 
 try {
@@ -168,6 +179,83 @@ try {
   assert.equal(proxyCircuitWithReset.until, proxyReset);
   assert.equal(isRetryableGatewayFailure({ status: 0, error: 'upstream returned no content frame' }), false);
   console.log('PASS empty-frame and proxy-circuit classification: clear non-quota errors, never retryable');
+
+  writeAdminFixture(testHome);
+  const proxyNow = Date.UTC(2026, 11, 21, 2, 0, 0);
+  const proxyFixture = {
+    fail_count: 5,
+    last_used: Math.floor((proxyNow - 12_000) / 1000),
+    last_error: 'upstream returned no content frame',
+  };
+  const adminFetch = async (url, init = {}) => {
+    assert.equal(init.headers?.Authorization, 'Bearer fixture-test-value');
+    if (String(url).endsWith('/admin/api/config')) return response(200, { config: { proxy_cooldown_min: 1 } });
+    if (String(url).endsWith('/admin/api/proxies')) return response(200, { items: [{ id: 1, enabled: true, ...proxyFixture }] });
+    throw new Error('unexpected fixture URL');
+  };
+  const liveProxyStatus = await queryLocalProxyStatus(
+    { geminiWebAdminUrl: 'http://127.0.0.1:8083' },
+    { fetchImpl: adminFetch, home: testHome, now: proxyNow },
+  );
+  assert.equal(liveProxyStatus.available, true);
+  assert.equal(liveProxyStatus.inCooldown, true);
+  assert.equal(liveProxyStatus.failCount, 5);
+  assert.equal(liveProxyStatus.remainingSec, 48);
+  assert.equal(liveProxyStatus.cooldownUntil, proxyNow + 48_000);
+
+  const realCooldown = await classifyGatewayFailureLive({
+    status: 502,
+    now: proxyNow,
+    error: 'proxy_unavailable: all configured proxies are in circuit-breaker cooldown',
+  }, {
+    fetchImpl: adminFetch,
+    home: testHome,
+    now: proxyNow,
+    cfg: { geminiWebAdminUrl: 'http://127.0.0.1:8083' },
+  });
+  assert.equal(realCooldown.kind, 'proxy_circuit');
+  assert.equal(realCooldown.until, proxyNow + 48_000);
+  assert.equal(realCooldown.remainingSec, 48);
+  assert.match(realCooldown.message, /还需约 48 秒/);
+  assert.match(realCooldown.message, /恢复/);
+  assert.match(realCooldown.message, /「重置代理」/);
+
+  const atDeadline = computeProxyCooldown(
+    { id: 1, fail_count: 5, last_used: Math.floor(proxyNow / 1000) },
+    { proxy_cooldown_min: 1 },
+    proxyNow + 60_000,
+  );
+  assert.equal(atDeadline.remainingSec, 0);
+  assert.equal(atDeadline.inCooldown, false);
+  const justBeforeDeadline = computeProxyCooldown(
+    { id: 1, fail_count: 5, last_used: Math.floor(proxyNow / 1000) },
+    { proxy_cooldown_min: 1 },
+    proxyNow + 59_999,
+  );
+  assert.equal(justBeforeDeadline.remainingSec, 1);
+  const belowThreshold = computeProxyCooldown(
+    { id: 1, fail_count: 4, last_used: Math.floor(proxyNow / 1000) },
+    { proxy_cooldown_min: 1 },
+    proxyNow,
+  );
+  assert.equal(belowThreshold.inCooldown, false);
+  assert.equal(belowThreshold.cooldownUntil, 0);
+  assert.equal(belowThreshold.remainingSec, 0);
+
+  const offlineRoot = join(testHome, 'proxy-offline');
+  mkdirSync(offlineRoot, { recursive: true });
+  writeAdminFixture(offlineRoot);
+  const offlineFetch = async () => { throw new Error('offline'); };
+  assert.equal(await queryLocalProxyStatus({}, { fetchImpl: offlineFetch, home: offlineRoot, now: proxyNow }), null);
+  const offlineFailure = await classifyGatewayFailureLive({
+    status: 502,
+    now: proxyNow,
+    error: 'proxy_unavailable: all configured proxies are disabled or in circuit-breaker cooldown',
+  }, { fetchImpl: offlineFetch, home: offlineRoot, now: proxyNow, cfg: {} });
+  assert.equal(offlineFailure.kind, 'proxy_circuit');
+  assert.equal(offlineFailure.until, 0);
+  assert.equal(offlineFailure.message, '本机 Gemini Web 代理已触发熔断冷却（通常由上游连续返回空帧或网络中断引起，非账号额度耗尽），请稍等或到后端管理面板重置代理后重试，未切换模型');
+  console.log('PASS proxy cooldown: live deadline, 48s copy, threshold boundary and unreachable fallback');
 
   const noisyOutput = '\x1b[31mred\x1b[0m\x00\x07\tkeep\nline\r';
   assert.equal(sanitizeToolOutputForProvider(noisyOutput, 'web'), 'red\tkeep\nline\r');
@@ -497,12 +585,32 @@ try {
   console.log('PASS 180s timeout retry: one timeout retried on same model; RPH and quota never retried');
 
   const markups = readFileSync(new URL('../patches/dock-markup.js', import.meta.url), 'utf8');
-  const helperSource = `${markups.split('    const wcTitle')[0]}\nreturn { wcProbeStatusLabel, wcModelStateLabel };`;
-  const { wcProbeStatusLabel, wcModelStateLabel } = new Function(helperSource)();
+  const helperSource = `${markups.split('    const wcTitle')[0]}\nreturn { wcProbeStatusLabel, wcModelStateLabel, wcProxyStatusHtml, wcProxyRemainingSec };`;
+  const escHtml = (value) => String(value ?? '').replace(/[&<>"']/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[char]));
+  const { wcProbeStatusLabel, wcModelStateLabel, wcProxyStatusHtml, wcProxyRemainingSec } = new Function('escHtml', helperSource)(escHtml);
   const noCountdownProbe = { status: 'cooldown', until: 0, message: '本机 RPH 上限已满（等滚动小时释放）' };
   assert.equal(wcProbeStatusLabel(noCountdownProbe), '本机 RPH 上限已满（等滚动小时释放）');
   assert.equal(wcModelStateLabel({ state: '冷却中', until: 0, probeMsg: noCountdownProbe.message }), noCountdownProbe.message);
   assert.doesNotMatch(wcProbeStatusLabel(noCountdownProbe), /2m|冷却\s*·/);
+  assert.equal(wcProxyStatusHtml({ inCooldown: false, failCount: 0, threshold: 5 }, now), '');
+  const coolingMarkup = wcProxyStatusHtml({
+    inCooldown: true,
+    failCount: 5,
+    threshold: 5,
+    cooldownUntil: now + 48_000,
+    lastError: 'upstream returned no content frame',
+  }, now);
+  assert.match(coolingMarkup, /代理熔断/);
+  assert.match(coolingMarkup, /data-wc-proxy-countdown>剩 48s/);
+  assert.match(coolingMarkup, /\d{2}:\d{2}/);
+  assert.match(coolingMarkup, /data-wc-act="reset-proxy"/);
+  assert.match(coolingMarkup, />重置代理<\/button>/);
+  assert.equal(wcProxyRemainingSec({ cooldownUntil: now + 48_000 }, now + 1000), 47);
+  assert.equal(wcProxyRemainingSec({ cooldownUntil: now }, now), 0);
+  const residualMarkup = wcProxyStatusHtml({ inCooldown: false, failCount: 2, threshold: 5 }, now);
+  assert.match(residualMarkup, /代理失败分 2\/5/);
+  assert.match(residualMarkup, /data-wc-act="reset-proxy"/);
+  assert.equal(wcProxyStatusHtml(null, now), '');
 
   let concurrentFetches = 0;
   let releaseFetch;
@@ -550,7 +658,89 @@ try {
   const storedRoute = JSON.parse(readFileSync(join(testHome, 'rph', '.gemini', 'config', 'scripts', 'cascade-route.json'), 'utf8'));
   assert.equal(storedRoute.probe.until, 0);
   assert.equal(storedRoute.probe.message, rphProbe.message);
+
+  const proxyDockRoot = join(testHome, 'proxy-dock');
+  const proxyClock = { now };
+  let proxyDockFailures = 5;
+  let proxyResetPosts = 0;
+  const proxyDockFetch = async (url, init = {}) => {
+    const target = String(url);
+    if (target.endsWith('/admin/api/config')) return response(200, { config: { proxy_cooldown_min: 1 } });
+    if (target.endsWith('/admin/api/proxies/1/reset') && init.method === 'POST') {
+      proxyResetPosts++;
+      proxyDockFailures = 0;
+      return response(200, { ok: true });
+    }
+    if (target.endsWith('/admin/api/proxies')) {
+      return response(200, {
+        items: [{
+          id: 1,
+          enabled: true,
+          fail_count: proxyDockFailures,
+          last_used: Math.floor((proxyClock.now - 12_000) / 1000),
+          last_error: proxyDockFailures ? 'upstream returned no content frame' : '',
+        }],
+      });
+    }
+    if (target.endsWith('/v1/models')) return response(200, { data: [] });
+    throw new Error('unexpected dock fixture URL');
+  };
+  const proxyDockRuntime = loadDockRuntime(proxyDockRoot, proxyDockFetch, proxyClock);
+  writeAdminFixture(proxyDockRoot);
+  const dockProxyStatus = await proxyDockRuntime.proxyStatus();
+  assert.equal(dockProxyStatus.available, true);
+  assert.equal(dockProxyStatus.inCooldown, true);
+  assert.equal(dockProxyStatus.remainingSec, 48);
+  const dockSnapshot = await proxyDockRuntime.snapshot('');
+  assert.equal(dockSnapshot.proxyStatus.failCount, 5);
+  proxyDockFailures = 3;
+  const residualProxyStatus = await proxyDockRuntime.proxyStatus();
+  assert.equal(residualProxyStatus.inCooldown, false);
+  assert.equal(residualProxyStatus.failCount, 3);
+  proxyDockFailures = 5;
+  const resetResult = await proxyDockRuntime.resetProxy();
+  assert.equal(resetResult.ok, true);
+  assert.equal(resetResult.proxyStatus.failCount, 0);
+  assert.equal(resetResult.proxyStatus.inCooldown, false);
+  assert.equal(proxyResetPosts, 1);
+  assert.equal(wcProxyStatusHtml(resetResult.proxyStatus, proxyClock.now), '');
+
+  const dockUi = readFileSync(new URL('../patches/dock-ui.js', import.meta.url), 'utf8');
+  const bindStart = dockUi.indexOf('    const bindCascadeDockActions=root=>{');
+  const bindEnd = dockUi.indexOf('\n    };\n', bindStart);
+  assert.ok(bindStart >= 0 && bindEnd > bindStart);
+  const bindBlock = dockUi.slice(bindStart, bindEnd + '\n    };'.length);
+  const resetCalls = [];
+  const refreshCalls = [];
+  const toastCalls = [];
+  const makeBind = new Function(
+    'invokeSidecar', 'invokeSidecarAsync', 'showToast',
+    `let wcStudioCollapsed=true;${bindBlock};return bindCascadeDockActions;`,
+  );
+  const bindActions = makeBind(
+    (payload) => refreshCalls.push(payload),
+    async (payload) => {
+      resetCalls.push(payload);
+      return { ok: true, proxyStatus: resetResult.proxyStatus };
+    },
+    (message, isError) => toastCalls.push({ message, isError }),
+  );
+  const resetButton = {
+    disabled: false,
+    textContent: '重置代理',
+    onclick: null,
+    getAttribute: (name) => name === 'data-wc-act' ? 'reset-proxy' : null,
+  };
+  bindActions({ querySelectorAll: () => [resetButton] });
+  resetButton.onclick({ stopPropagation() {} });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(resetCalls, [{ action: 'cascadeResetProxy' }]);
+  assert.deepEqual(refreshCalls, [{ action: 'refreshTelemetry' }]);
+  assert.deepEqual(toastCalls, [{ message: '已重置', isError: false }]);
+  assert.equal(resetButton.textContent, '已重置');
+
   console.log('PASS dock: in-flight merge, 10s reuse, forced re-probe, RPH until=0 and no-countdown labels');
+  console.log('PASS proxy dock: compact render, countdown, reset action and healthy-state restoration');
 } finally {
   if (originalHome === undefined) delete process.env.WEB_CASCADE_HOME;
   else process.env.WEB_CASCADE_HOME = originalHome;

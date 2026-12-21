@@ -14,6 +14,8 @@ Native Markdown rendering with the bottom-left control dock.
 
 In v0.2.3, AI Studio starts collapsed. Its single line shows the available count, the locked model and search status, or that no models are available. Click ▸ to reveal Neon, Hydrogen, Helium and the search toggle. Click ▾ to collapse. Polling preserves your choice while Web and native quotas stay visible.
 
+Since v0.2.4, a Gemini Web circuit-breaker cooldown shows a live countdown and recovery time in the Web section, with a compact **Reset proxy** button beside it. Residual failure counts appear as a compact hint. Healthy state adds no dock height. Resetting calls only the local Gemini Web backend, leaves the current route mode and locked model unchanged, and never returns admin credentials to the frontend.
+
 If you already have an older dock, restore the clean files for your Beautify version before installing. The patcher will not overlay an older dock.
 
 ## Architecture
@@ -135,7 +137,9 @@ The managed backend persists `per_ip_*` settings and hot-syncs them through its 
 
 `upstream returned no content frame` and `StreamGenerate ... EOF` mean that the upstream web client returned an empty frame or disconnected. A long context combined with large tool logs makes a web refusal more likely; this does not mean the account quota is exhausted. The hook stops immediately without retrying in place, preventing additional proxy `fail_count` increments from triggering a circuit breaker. Run `/compact` to reduce the context, shorten tool logs, or switch models before retrying.
 
-`代理都在熔断冷却中`, `all proxies ... cooldown`, or `proxy ... circuit` means the local Gemini Web proxy is in circuit-breaker cooldown. Repeated upstream empty frames or network interruptions usually cause this state, which is also separate from account quota. Wait for the cooldown to expire, or reset the proxy from the backend management panel after checking it. If brief network interruptions trip the breaker too often, reduce `proxy_cooldown_min` through the official `@dorokuma/magpie-gemini-web` configuration and keep retries out of the hook layer.
+`代理都在熔断冷却中`, `all proxies ... cooldown`, or `proxy ... circuit` means the local Gemini Web proxy is in circuit-breaker cooldown. Repeated upstream empty frames or network interruptions usually cause this state, which is also separate from account quota. The hook reads the local admin API and calculates the real recovery time as `last_used + proxy_cooldown_min`. The **Reset proxy** button in the bottom-left dock immediately clears the failure score and restores the proxy without changing the route mode or locked model.
+
+For a single-proxy deployment, use `retry_attempts=1` and `proxy_cooldown_min=1`. One client request can then record at most one proxy failure instead of letting internal retries push the only proxy across the breaker threshold. The shorter cooldown provides a faster recovery check. Hot-update these values through the Gemini Web backend's official admin API. The admin URL defaults to `http://127.0.0.1:8083`; an optional loopback-only `geminiWebAdminUrl` setting is supported. The hook and Beautify read the runtime user profile's local admin credential at call time and quietly fall back when the API is unavailable.
 
 ## Rollback
 

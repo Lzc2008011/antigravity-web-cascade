@@ -1,3 +1,30 @@
+    const wcProxyRemainingSec=(proxyStatus,now=Date.now())=>{
+      const until=Number(proxyStatus?.cooldownUntil)||0;
+      return until>now?Math.ceil((until-now)/1000):0;
+    };
+    const wcProxyClock=until=>{
+      const date=new Date(Number(until));
+      if(!Number.isFinite(date.getTime()))return '';
+      return date.toLocaleTimeString('zh-CN',{hour12:false,hour:'2-digit',minute:'2-digit'});
+    };
+    const wcProxyStatusHtml=(proxyStatus,now=Date.now())=>{
+      const failCount=Math.max(0,Number(proxyStatus?.failCount)||0);
+      if(!proxyStatus||(!proxyStatus.inCooldown&&failCount===0))return '';
+      const remaining=wcProxyRemainingSec(proxyStatus,now);
+      const threshold=Math.max(1,Number(proxyStatus.threshold)||5);
+      const clock=wcProxyClock(proxyStatus.cooldownUntil);
+      const cooling=Boolean(proxyStatus.inCooldown);
+      const label=cooling
+        ?(remaining>0
+          ?'代理熔断 · <span data-wc-proxy-countdown>剩 '+remaining+'s</span>'+(clock?' · '+escHtml(clock):'')
+          :'代理熔断中')
+        :'代理失败分 '+failCount+'/'+threshold;
+      const tone=cooling?'wc-proxy-cooldown':'wc-proxy-residual';
+      const title=String(proxyStatus.lastError||'').trim()||(cooling?'本地 Gemini Web 代理处于熔断冷却':'本地 Gemini Web 代理存在失败记录');
+      return '<div class="wc-proxy-bar '+tone+'" title="'+escHtml(title)+'" role="status">'+
+        '<span class="wc-proxy-copy">'+label+'</span>'+
+        '<button type="button" class="wc-proxy-reset" data-wc-act="reset-proxy" aria-label="重置 Gemini Web 代理">重置代理</button></div>';
+    };
     const wcProbeStatusLabel=(probe,reset='')=>{
       const message=String(probe?.message||'').trim();
       if(probe?.status==='probing')return message||'测连中…';
@@ -51,10 +78,12 @@
     }
     const nativeHeader='<div class="hd wc-pool'+(lockedNative?' wc-active':'')+'" title="反重力原生额度。点击“原生剩余”切回原生直通；右侧标签只改变额度显示。">'+
       '<button type="button" class="wc-native-btn" data-wc-act="select-model" data-wc-provider="native" aria-pressed="'+lockedNative+'"><i class="wc-dot"></i>原生剩余</button>'+poolTabsHtml+'</div>';
+    const proxyStatusHtml=wcProxyStatusHtml(wc.proxyStatus,Date.now());
     const cascadeRows=
       '<div class="wc-route" title="'+routeTitle+'"><div class="wc-route-main"><span>'+routeModeLabel+'</span><strong>'+escHtml(routeName)+'</strong></div>'+routeActions+'</div>'+
       probeMessage+
       wcTitle('web','Gemini Web','<span class="wc-note'+(web.retry||web.stale?' wc-alert':'')+'">'+escHtml(webHint)+'</span>','Magpie 最近同步 '+(timeText(web.at)||'未知')+'，百分比为真实剩余量')+
+      proxyStatusHtml+
       wcBars(web.slots||[])+webPills+
       '<div class="div"></div>'+
       studioHeader+'<div id="wcStudioBody"'+(wcStudioCollapsed?' hidden':'')+'>'+studioRows+studioUsage+'</div>'+

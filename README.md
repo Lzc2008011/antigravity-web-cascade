@@ -14,6 +14,8 @@
 
 从 v0.2.3 起，AI Studio 默认收成一行，显示可用数量、锁定模型与联网状态，或「无可用」。点击 ▸ 展开 Neon、Hydrogen、Helium 和联网开关，再点 ▾ 收起。轮询刷新会保留当前选择，Gemini Web 额度和原生剩余区始终可见。
 
+从 v0.2.4 起，Gemini Web 代理熔断时会在 Web 区显示实时倒计时和恢复时刻，旁边提供「重置代理」按钮。存在残留失败分时显示紧凑提示。健康状态不增加控制台高度。重置只调用本机 Gemini Web 后端，不改变当前路由模式或锁定模型，也不会把管理凭据返回给前端。
+
 已有旧版控制台时，先用对应版本的干净 Beautify 文件恢复插件基线，再运行安装器。补丁不会叠加到旧面板上。
 
 ## 架构
@@ -160,7 +162,9 @@ magpie plugin options @dorokuma/magpie-gemini-web '{"per_ip_concurrent":5,"per_i
 
 `upstream returned no content frame` 和 `StreamGenerate ... EOF` 表示上游网页端返回空帧或断开连接。长上下文叠加大量工具日志时更容易触发网页端拒答，这不等于账号额度耗尽。Hook 会立即中止且不在原地重试，以免继续增加代理的 `fail_count` 并触发熔断。先执行 `/compact` 压缩上下文，减少单轮工具日志，或切换到其他模型后重试。
 
-`代理都在熔断冷却中`、`all proxies ... cooldown` 或 `proxy ... circuit` 表示本机 Gemini Web 代理已进入熔断冷却。这通常由上游连续返回空帧或网络中断引起，也不代表账号额度耗尽。等待冷却结束，或在后端管理面板确认后重置代理再重试。如果短暂网络波动导致熔断过于频繁，可在 `@dorokuma/magpie-gemini-web` 的官方配置中调短 `proxy_cooldown_min`，并避免在 Hook 层原地重试。
+`代理都在熔断冷却中`、`all proxies ... cooldown` 或 `proxy ... circuit` 表示本机 Gemini Web 代理已进入熔断冷却。这通常由上游连续返回空帧或网络中断引起，也不代表账号额度耗尽。Hook 会读取本机管理接口，按 `last_used + proxy_cooldown_min` 计算真实恢复时间。也可以在左下角控制台点「重置代理」立即清除失败分并恢复代理，路由模式与模型锁定保持不变。
+
+单代理部署推荐使用 `retry_attempts=1` 和 `proxy_cooldown_min=1`。前者让一次客户端调用最多记一个代理失败分，避免后端内部重试把唯一的代理迅速推过熔断阈值。后者缩短冷却验证周期。可通过 Gemini Web 后端官方管理接口热更新，无需修改路由。管理地址默认是 `http://127.0.0.1:8083`，需要时可在配置中用 `geminiWebAdminUrl` 指向同机回环端口；Hook 和 Beautify 只读取运行时用户目录中的管理凭据，查询失败时静默降级。
 
 ## 更新与回滚
 

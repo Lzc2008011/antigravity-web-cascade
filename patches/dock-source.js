@@ -8,6 +8,8 @@ const cascadeDockRuntime = (() => {
   const eventsPath = join(scripts, 'web_cascade.log');
   const modelsUrl = 'http://127.0.0.1:3425/v1/models';
   const gatewayUrl = 'http://127.0.0.1:3425/v1/chat/completions';
+  const proxyAdminFallback = 'http://127.0.0.1:8083';
+  const proxyFailThreshold = 5;
   const modelTtlMs = 30_000;
   const probeRecentMs = 10_000;
   const memory = new Map();
@@ -144,6 +146,125 @@ const cascadeDockRuntime = (() => {
       })
       .finally(() => clearTimeout(timer));
     return modelCache.promise;
+  }
+
+  function proxyAdminOrigin() {
+    const cfg = cached(join(configRoot, 'web_cascade_config.json'), (raw) => JSON.parse(raw), {});
+    try {
+      const url = new URL(String(cfg?.geminiWebAdminUrl || proxyAdminFallback).trim());
+      const host = url.hostname.toLowerCase();
+      if (!['http:', 'https:'].includes(url.protocol) || !['127.0.0.1', 'localhost', '::1', '[::1]'].includes(host)) {
+        return proxyAdminFallback;
+      }
+      return url.origin;
+    } catch {
+      return proxyAdminFallback;
+    }
+  }
+
+  function proxyTimestampMs(value) {
+    const number = Number(value);
+    if (!Number.isFinite(number) || number <= 0) return 0;
+    return number > 10_000_000_000 ? number : number * 1000;
+  }
+
+  function safeProxyError(value) {
+    return String(value || '')
+      .replace(/https?:\/\/[^\s"']+\?[^\s"']*/gi, (match) => `${match.split('?')[0]}?<redacted>`)
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 240);
+  }
+
+  function computeProxyStatus(proxy, config, now = Date.now()) {
+    const failCount = Math.max(0, Number(proxy?.fail_count ?? proxy?.failCount) || 0);
+    const rawCooldown = Number(config?.proxy_cooldown_min ?? config?.cooldownMin);
+    const cooldownMin = Number.isFinite(rawCooldown) && rawCooldown >= 0 ? rawCooldown : 120;
+    const lastUsed = proxyTimestampMs(proxy?.last_used ?? proxy?.lastUsed);
+    const cooldownUntil = failCount >= proxyFailThreshold && cooldownMin > 0 && lastUsed
+      ? lastUsed + cooldownMin * 60_000
+      : 0;
+    const remainingSec = cooldownUntil > now ? Math.ceil((cooldownUntil - now) / 1000) : 0;
+    const inCooldown = failCount >= proxyFailThreshold && (cooldownMin <= 0 || cooldownUntil > now);
+    return {
+      available: true,
+      inCooldown,
+      failCount,
+      threshold: proxyFailThreshold,
+      cooldownMin,
+      cooldownUntil,
+      remainingSec,
+      proxyId: Number.isInteger(proxy?.id) ? proxy.id : 0,
+      lastError: safeProxyError(proxy?.last_error ?? proxy?.lastError),
+    };
+  }
+
+  async function proxyAdminJson(base, token, path, method = 'GET') {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 1800);
+    try {
+      const res = await fetch(base + path, {
+        method,
+        headers: { Authorization: `Bearer ${token}` },
+        redirect: 'error',
+        signal: controller.signal,
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return await res.json();
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async function proxyStatus() {
+    try {
+      const secrets = JSON.parse(
+        readFileSync(join(runtimeHome, '.local', 'share', 'magpie-gemini-web', 'secrets.json'), 'utf8').replace(/^\uFEFF/, ''),
+      );
+      const token = String(secrets.adminToken || secrets.admin_token || '').trim();
+      if (!token) return null;
+      const base = proxyAdminOrigin();
+      const [configPayload, proxiesPayload] = await Promise.all([
+        proxyAdminJson(base, token, '/admin/api/config'),
+        proxyAdminJson(base, token, '/admin/api/proxies'),
+      ]);
+      const items = Array.isArray(proxiesPayload?.items) ? proxiesPayload.items : [];
+      const enabled = items.filter((proxy) => proxy?.enabled && Number.isInteger(proxy.id));
+      const chosen = (enabled.length ? enabled : items.filter((proxy) => Number.isInteger(proxy?.id)))
+        .sort((left, right) => (Number(right.fail_count) || 0) - (Number(left.fail_count) || 0) || Number(left.id) - Number(right.id))[0];
+      if (!chosen) {
+        return {
+          available: true,
+          inCooldown: false,
+          failCount: 0,
+          threshold: proxyFailThreshold,
+          cooldownMin: Number(configPayload?.config?.proxy_cooldown_min) || 0,
+          cooldownUntil: 0,
+          remainingSec: 0,
+          proxyId: 0,
+          lastError: '',
+        };
+      }
+      return computeProxyStatus(chosen, configPayload?.config || {});
+    } catch {
+      return null;
+    }
+  }
+
+  async function resetProxy() {
+    try {
+      const current = await proxyStatus();
+      if (!current || !current.proxyId) return { ok: false, proxyStatus: current };
+      const secrets = JSON.parse(
+        readFileSync(join(runtimeHome, '.local', 'share', 'magpie-gemini-web', 'secrets.json'), 'utf8').replace(/^\uFEFF/, ''),
+      );
+      const token = String(secrets.adminToken || secrets.admin_token || '').trim();
+      if (!token) return { ok: false, proxyStatus: current };
+      await proxyAdminJson(proxyAdminOrigin(), token, `/admin/api/proxies/${current.proxyId}/reset`, 'POST');
+      return { ok: true, proxyStatus: await proxyStatus() };
+    } catch {
+      return { ok: false, proxyStatus: null };
+    }
   }
 
   function normalizeRoute(raw) {
@@ -351,7 +472,7 @@ const cascadeDockRuntime = (() => {
     });
   }
 
-  function snapshot(cid) {
+  async function snapshot(cid) {
     void refreshModels();
     const now = Date.now();
     const cards = cached(quotaPath, readCards, {});
@@ -370,6 +491,7 @@ const cascadeDockRuntime = (() => {
     const retry = pause('studio');
     const stale = (at) => !at || now - at > 600000;
     const today = studioCard?.at && new Date(studioCard.at).toDateString() === new Date(now).toDateString();
+    const liveProxyStatus = await proxyStatus();
     const state = cool.length
       ? '冷却中'
       : retry
@@ -393,6 +515,7 @@ const cascadeDockRuntime = (() => {
       routeState,
       search: routeState.search,
       probe: routeState.probe,
+      proxyStatus: liveProxyStatus,
       minute: Math.floor(now / 60000),
       web: {
         at: webCard?.at || 0,
@@ -642,10 +765,12 @@ const cascadeDockRuntime = (() => {
     resolveModelId,
     probeModel,
     probeFailure,
+    proxyStatus,
+    resetProxy,
   };
 })();
 
-const cascadeDockSnapshot = (cid) => cascadeDockRuntime.snapshot(cid);
+const cascadeDockSnapshot = async (cid) => cascadeDockRuntime.snapshot(cid);
 
 function cascadeDockHandleInvoke(payload = {}, onTick = () => {}) {
   if (payload.action === 'cascadeSelectModel') {
@@ -675,6 +800,13 @@ function cascadeDockHandleInvoke(payload = {}, onTick = () => {}) {
       silent: true,
       data: cascadeDockRuntime.forceProbe(onTick),
     };
+  }
+  if (payload.action === 'cascadeResetProxy') {
+    return cascadeDockRuntime.resetProxy().then((data) => ({
+      replyId: payload.replyId,
+      silent: true,
+      data,
+    }));
   }
   return null;
 }

@@ -138,12 +138,15 @@ export function inspectBeautifyFiles(hubDir = DEFAULT_HUB_DIR) {
     inj.includes('${wcMini}') &&
     inj.includes('data-wc-act="select-model"') &&
     inj.includes('data-wc-act="toggle-studio"') &&
+    inj.includes('data-wc-proxy-countdown') &&
     inj.includes('bindCascadeDockActions(shadow);');
   const dockServer =
-    srv.includes('cascadeDock: cascadeDockSnapshot(cleanCid),') &&
+    srv.includes('cascadeDock: await cascadeDockSnapshot(cleanCid),') &&
     /(?:const|function)\s+cascadeDockSnapshot\b/.test(srv) &&
     srv.includes('cascadeDockHandleInvoke(payload, () =>') &&
-    srv.includes("cascadeSelectModel");
+    srv.includes("cascadeSelectModel") &&
+    srv.includes("cascadeResetProxy") &&
+    srv.includes("/api/cascade/reset-proxy");
   const allPatched = nativeUi && dockInjector && dockServer;
   return {
     status: allPatched ? 'already_patched' : 'needs_patch',
@@ -195,13 +198,16 @@ function patchInjectorDock(source, dockUi, dockStyle, dockMarkup) {
     if (!source.includes('data-wc-act="toggle-studio"')) {
       throw new Error('older dock detected; restore the clean Beautify baseline before applying the collapsible dock');
     }
+    if (!source.includes('data-wc-proxy-countdown')) {
+      throw new Error('older dock detected; restore the clean Beautify baseline before applying proxy cooldown controls');
+    }
     return { content: source, changed: false };
   }
   if (hasRows !== hasMini) {
     throw new Error('partial dock patch detected in injector.mjs');
   }
   // Keep the disclosure local to this runtime, outside the polling render.
-  let i = replaceOnce(source, '  let lastDockSig =', '  let wcStudioCollapsed = true;\n  let lastDockSig =', 'injector.dock.state');
+  let i = replaceOnce(source, '  let lastDockSig =', '  let wcStudioCollapsed = true;\n  let wcProxyTimer = 0;\n  let lastDockSig =', 'injector.dock.state');
   const markEol = i.includes('pickPrimaryReset(quotas);\r\n    const resetCompact') ? '\r\n' : '\n';
   const mark = `    const soonestReset = pickPrimaryReset(quotas);${markEol}    const resetCompact`;
   i = replaceOnce(i, mark, `${dockUi}\n${mark}`, 'injector.dock.ui');
@@ -274,23 +280,27 @@ function patchInjectorDock(source, dockUi, dockStyle, dockMarkup) {
   if (tabLoop < 0 || afterTabs < 0 || afterTabs - tabLoop > 800) {
     throw new Error('anchor mismatch [injector.dock.action-bindings]');
   }
-  i = i.slice(0, afterTabs) + '    bindCascadeDockActions(shadow);\n' + i.slice(afterTabs);
+  i = i.slice(0, afterTabs) + '    bindCascadeDockActions(shadow);\n    syncCascadeProxyCountdown(shadow);\n' + i.slice(afterTabs);
 
   return { content: i, changed: true };
 }
 
 function patchServerDock(source, dockSourceCode) {
-  const hasSnapshotCall = source.includes('cascadeDock: cascadeDockSnapshot(cleanCid),');
+  const hasSnapshotCall = source.includes('cascadeDock: await cascadeDockSnapshot(cleanCid),');
   const hasSnapshotFn = /(?:const|function)\s+cascadeDockSnapshot\b/.test(source);
   const hasIpc = source.includes('cascadeDockHandleInvoke(payload, () =>');
+  const hasProxyApi = source.includes('/api/cascade/reset-proxy') && source.includes('cascadeResetProxy');
   if (hasSnapshotCall && hasSnapshotFn) {
-    if (!hasIpc) {
+    if (!hasIpc || !hasProxyApi) {
       throw new Error('legacy dock patch detected in server.mjs; restore the clean upstream baseline before applying v2');
     }
     return { content: source, changed: false };
   }
   if (hasSnapshotCall !== hasSnapshotFn) {
     throw new Error('partial dock patch detected in server.mjs');
+  }
+  if ((source.includes('cascadeDock: cascadeDockSnapshot(cleanCid),') || source.includes('cascadeDockHandleInvoke')) && !hasProxyApi) {
+    throw new Error('older dock patch detected in server.mjs; restore the clean upstream baseline before applying proxy cooldown controls');
   }
   let s = source;
   if (!s.includes('openSync as cascadeOpen')) {
@@ -311,8 +321,14 @@ function patchServerDock(source, dockSourceCode) {
   s = replaceOnce(
     s,
     'context: telemetryEngine.getConversationMetrics(cleanCid),',
-    'context: telemetryEngine.getConversationMetrics(cleanCid),\n        cascadeDock: cascadeDockSnapshot(cleanCid),',
+    'context: telemetryEngine.getConversationMetrics(cleanCid),\n        cascadeDock: await cascadeDockSnapshot(cleanCid),',
     'server.dock.payload',
+  );
+  s = replaceOnce(
+    s,
+    '    const script = createSidebarScript();',
+    "    const script = createSidebarScript();\n\n    app.api('/api/cascade/status', async () => ({\n      ok: true,\n      proxyStatus: await cascadeDockRuntime.proxyStatus(),\n    }), 'GET');\n    app.api('/api/cascade/reset-proxy', async () => await cascadeDockRuntime.resetProxy(), 'POST');",
+    'server.proxy.api',
   );
   return { content: s, changed: true };
 }
@@ -516,7 +532,7 @@ function parseArgs(argv) {
   const opts = { cmd: 'check' };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
-    if (a === '--check') opts.cmd = 'check';
+    if (a === '--check' || a === '--status') opts.cmd = 'check';
     else if (a === '--apply') opts.cmd = 'apply';
     else if (a === '--rollback') opts.cmd = 'rollback';
     else if (a === '--dry-run') opts.dryRun = true;

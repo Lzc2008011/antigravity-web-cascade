@@ -207,6 +207,7 @@ function loadConfig() {
     mode: 'smart',
     displayMode: 'inline_visible', // 'inline_visible' | 'system_only'
     gatewayUrl: 'http://127.0.0.1:3425/v1/chat/completions',
+    geminiWebAdminUrl: 'http://127.0.0.1:8083',
     quotasUrl: 'http://127.0.0.1:3425/v1/magpie/quotas',
     model: 'group/neon-web-first',
     timeoutMs: 180000,
@@ -390,6 +391,103 @@ function formatRecoveryTime(until) {
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
 
+const PROXY_FAIL_THRESHOLD = 5;
+
+function proxyAdminOrigin(value) {
+  const fallback = 'http://127.0.0.1:8083';
+  try {
+    const url = new URL(String(value || fallback).trim());
+    const host = url.hostname.toLowerCase();
+    if (!['http:', 'https:'].includes(url.protocol) || !['127.0.0.1', 'localhost', '::1', '[::1]'].includes(host)) return fallback;
+    return url.origin;
+  } catch {
+    return fallback;
+  }
+}
+
+function proxyTimestampMs(value) {
+  const number = Number(value);
+  if (!Number.isFinite(number) || number <= 0) return 0;
+  return number > 10_000_000_000 ? number : number * 1000;
+}
+
+function safeProxyError(value) {
+  return String(value || '')
+    .replace(/https?:\/\/[^\s"']+\?[^\s"']*/gi, match => `${match.split('?')[0]}?<redacted>`)
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 240);
+}
+
+export function computeProxyCooldown(proxy = {}, config = {}, now = Date.now()) {
+  const failCount = Math.max(0, Number(proxy.fail_count ?? proxy.failCount) || 0);
+  const cooldownValue = Number(config.proxy_cooldown_min ?? config.cooldownMin);
+  const cooldownMin = Number.isFinite(cooldownValue) && cooldownValue >= 0 ? cooldownValue : 120;
+  const lastUsed = proxyTimestampMs(proxy.last_used ?? proxy.lastUsed);
+  const cooldownUntil = failCount >= PROXY_FAIL_THRESHOLD && cooldownMin > 0 && lastUsed
+    ? lastUsed + cooldownMin * 60_000
+    : 0;
+  const remainingSec = cooldownUntil > now ? Math.ceil((cooldownUntil - now) / 1000) : 0;
+  const inCooldown = failCount >= PROXY_FAIL_THRESHOLD && (cooldownMin <= 0 || cooldownUntil > now);
+  return {
+    available: true,
+    inCooldown,
+    failCount,
+    threshold: PROXY_FAIL_THRESHOLD,
+    cooldownMin,
+    cooldownUntil,
+    remainingSec,
+    proxyId: Number.isInteger(proxy.id) ? proxy.id : 0,
+    lastError: safeProxyError(proxy.last_error ?? proxy.lastError),
+  };
+}
+
+export async function queryLocalProxyStatus(cfg = {}, options = {}) {
+  const fetchFn = options.fetchImpl || globalThis.fetch;
+  const home = options.home || RUNTIME_HOME;
+  const now = Number.isFinite(Number(options.now)) ? Number(options.now) : Date.now();
+  if (typeof fetchFn !== 'function') return null;
+  try {
+    const secrets = JSON.parse(readFileSync(join(home, '.local', 'share', 'magpie-gemini-web', 'secrets.json'), 'utf8').replace(/^\uFEFF/, ''));
+    const token = String(secrets.adminToken || secrets.admin_token || '').trim();
+    if (!token) return null;
+    const base = proxyAdminOrigin(cfg.geminiWebAdminUrl);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 1800);
+    const getJson = async path => {
+      const res = await fetchFn(base + path, {
+        headers: { Authorization: `Bearer ${token}` },
+        redirect: 'error',
+        signal: controller.signal,
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return res.json();
+    };
+    try {
+      const [configPayload, proxiesPayload] = await Promise.all([
+        getJson('/admin/api/config'),
+        getJson('/admin/api/proxies'),
+      ]);
+      const items = Array.isArray(proxiesPayload?.items) ? proxiesPayload.items : [];
+      const enabled = items.filter(proxy => proxy?.enabled && Number.isInteger(proxy.id));
+      const chosen = (enabled.length ? enabled : items.filter(proxy => Number.isInteger(proxy?.id)))
+        .sort((left, right) => (Number(right.fail_count) || 0) - (Number(left.fail_count) || 0) || Number(left.id) - Number(right.id))[0];
+      if (!chosen) {
+        return {
+          available: true, inCooldown: false, failCount: 0, threshold: PROXY_FAIL_THRESHOLD,
+          cooldownMin: Number(configPayload?.config?.proxy_cooldown_min) || 0,
+          cooldownUntil: 0, remainingSec: 0, proxyId: 0, lastError: '',
+        };
+      }
+      return computeProxyCooldown(chosen, configPayload?.config || {}, now);
+    } finally {
+      clearTimeout(timer);
+    }
+  } catch {
+    return null;
+  }
+}
+
 export function parseRetryAfterMs(value, now = Date.now()) {
   const raw = String(value ?? '').trim();
   if (!raw) return 0;
@@ -454,13 +552,27 @@ export function classifyGatewayFailure(input = {}) {
   const realUntil = Math.max(retryUntil, ...resetCandidates, 0);
 
   if (/代理都在熔断冷却中|all\s+proxies[\s\S]*cooldown|proxy[\s\S]*circuit/i.test(rawText)) {
+    const proxyStatus = input.proxyStatus && typeof input.proxyStatus === 'object' ? input.proxyStatus : null;
+    const cooldownUntil = proxyStatus?.inCooldown ? Number(proxyStatus.cooldownUntil) || 0 : 0;
+    const remainingSec = cooldownUntil > now ? Math.ceil((cooldownUntil - now) / 1000) : 0;
+    const until = cooldownUntil > now ? cooldownUntil : realUntil;
+    const recovery = remainingSec > 0
+      ? `预计还需约 ${remainingSec} 秒，约 ${formatRecoveryTime(cooldownUntil).slice(-5)} 恢复`
+      : '';
+    const message = recovery
+      ? `本机 Gemini Web 代理已触发熔断冷却，${recovery}。也可在左下角面板点「重置代理」立即恢复，未切换模型`
+      : '本机 Gemini Web 代理已触发熔断冷却（通常由上游连续返回空帧或网络中断引起，非账号额度耗尽），请稍等或到后端管理面板重置代理后重试，未切换模型';
     return {
       kind: 'proxy_circuit',
       cooldown: true,
       retryable: false,
-      until: realUntil,
-      message: '本机 Gemini Web 代理已触发熔断冷却（通常由上游连续返回空帧或网络中断引起，非账号额度耗尽），请稍等或到后端管理面板重置代理后重试，未切换模型',
-      probeMessage: '代理熔断冷却中（非额度耗尽，请稍等或重置代理）',
+      until,
+      remainingSec,
+      proxyStatus,
+      message,
+      probeMessage: recovery
+        ? `代理熔断中（${recovery}）`
+        : '代理熔断冷却中（非额度耗尽，请稍等或重置代理）',
     };
   }
   if (/upstream\s+returned\s+no\s+content\s+frame|no\s+content\s+frame|StreamGenerate[\s\S]*EOF/i.test(rawText)) {
@@ -573,6 +685,13 @@ export function isRetryableGatewayFailure(result = {}) {
   if ((Number(result.status) || 0) !== 0) return false;
   const failure = classifyGatewayFailure(result);
   return failure.retryable && !failure.cooldown && !['rph', 'rpm', 'quota'].includes(failure.kind);
+}
+
+export async function classifyGatewayFailureLive(input = {}, options = {}) {
+  const initial = classifyGatewayFailure(input);
+  if (initial.kind !== 'proxy_circuit' || input.proxyStatus) return initial;
+  const proxyStatus = await queryLocalProxyStatus(options.cfg || {}, options);
+  return proxyStatus ? classifyGatewayFailure({ ...input, proxyStatus }) : initial;
 }
 
 const READ_ONLY_COMMAND_PATTERNS = [
@@ -1033,11 +1152,11 @@ export async function runExternalCascadeLoop(initialMessages,cfg,baseCwd,routeSt
       const params={...cfg,model:provider.model,timeoutMs:Math.min(cfg.timeoutMs||180000,left-1500)};
       const res=await callMagpieOnce(callMessages,params,!finalize);
       if(!res.ok){
-        const failure = classifyGatewayFailure({
+        const failure = await classifyGatewayFailureLive({
           ...res,
           now: Date.now(),
           quotaUntil: quotaCooldownUntil(provider.model),
-        });
+        }, { cfg });
         const retryLimit = Math.max(0, Math.floor(Number(cfg.timeoutRetries ?? 1)));
         if (isRetryableGatewayFailure(res) && retries < retryLimit && until - Date.now() > 6000) {
           retries++;
@@ -1315,12 +1434,12 @@ async function main() {
   if (!result.ok && routeState.mode === 'locked') {
     const targetModel = result.modelId || resolveLockedModel(routeState);
     const quotaUntil = quotaCooldownUntil(targetModel);
-    const failure = result.failure || classifyGatewayFailure({
+    const failure = result.failure || await classifyGatewayFailureLive({
       status: result.status,
       retry: result.retry,
       error: result.error,
       quotaUntil,
-    });
+    }, { cfg });
     const isCooldown = Boolean(failure.cooldown);
     const until = isCooldown && failure.until > Date.now() ? failure.until : 0;
     const probeMessage = failure.probeMessage || failure.message || result.error || '网关不可达或请求超时';
