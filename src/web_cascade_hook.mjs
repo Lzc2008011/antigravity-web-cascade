@@ -214,6 +214,7 @@ function loadConfig() {
     maxToolRounds: 8,
     maxHistoryMessages: 24,
     maxHistoryChars: 60000,
+    webMaxToolOutputChars: 6000,
     showSourceBadge: true,
     enableLocalTools: true,
     autoRepairBeautify: true,
@@ -452,6 +453,26 @@ export function classifyGatewayFailure(input = {}) {
   ].map(parseResetTimestamp).filter(value => value > now);
   const realUntil = Math.max(retryUntil, ...resetCandidates, 0);
 
+  if (/代理都在熔断冷却中|all\s+proxies[\s\S]*cooldown|proxy[\s\S]*circuit/i.test(rawText)) {
+    return {
+      kind: 'proxy_circuit',
+      cooldown: true,
+      retryable: false,
+      until: realUntil,
+      message: '本机 Gemini Web 代理已触发熔断冷却（通常由上游连续返回空帧或网络中断引起，非账号额度耗尽），请稍等或到后端管理面板重置代理后重试，未切换模型',
+      probeMessage: '代理熔断冷却中（非额度耗尽，请稍等或重置代理）',
+    };
+  }
+  if (/upstream\s+returned\s+no\s+content\s+frame|no\s+content\s+frame|StreamGenerate[\s\S]*EOF/i.test(rawText)) {
+    return {
+      kind: 'upstream_empty_frame',
+      cooldown: false,
+      retryable: false,
+      until: 0,
+      message: 'Gemini Web 上游返回空帧或断开连接（常见于长上下文叠加大量工具日志触发网页端拒答，非账号限流），已中止且未自动重试以防触发代理熔断；建议压缩上下文（/compact）或切其他模型',
+      probeMessage: '上游返回空帧/断连（建议压缩上下文或换模型）',
+    };
+  }
   if (/ip_slot_full|rph\s+limit\s+reached|all\s+proxy\s+slots\s+full|per_ip_rph/i.test(lower)) {
     return {
       kind: 'rph',
@@ -941,6 +962,18 @@ function cleanHistory(text) {
 function malformed(text) {
   return /(?:^|\n)\s*(?:\x60{3}\s*tool[_-]?calls?\b|<tool_call>|tool_call\s*\n\s*\{|(?:\x60{3}(?:json)?\s*)?\{\s*"(?:tool_calls?|name)"\s*:\s*(?:\[|\{|"(?:run_command|read_file|edit_file|write_file|list_dir|mcp_list_tools|mcp_call_tool)"))/i.test(text);
 }
+export function sanitizeToolOutputForProvider(output, providerKey, maxChars) {
+  const text = String(output ?? '');
+  const key = String(providerKey || '').trim();
+  if (key !== 'web' && !/^gemini-web\//i.test(key)) return text;
+  const cleaned = text
+    .replace(/\x1B\[[0-9;]*[A-Za-z]/g, '')
+    .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, '');
+  const configured = Number(maxChars);
+  const limit = Number.isFinite(configured) && configured > 0 ? Math.floor(configured) : 6000;
+  if (cleaned.length <= limit) return cleaned;
+  return `${cleaned.slice(0, limit)}...（已为 Gemini Web 通道截断剩余 ${cleaned.length - limit} 字符，避免长日志触发上游空帧）`;
+}
 export async function runExternalCascadeLoop(initialMessages,cfg,baseCwd,routeState) {
   const messages = [...initialMessages], executedTools = [], effects = [];
   const hasMax = cfg.maxToolRounds !== undefined && cfg.maxToolRounds !== null && cfg.maxToolRounds !== '';
@@ -1061,7 +1094,8 @@ export async function runExternalCascadeLoop(initialMessages,cfg,baseCwd,routeSt
           const decision = evaluateRepeatedAction({ mutation, repeated, signature, state: repeatState });
           repeatState = decision.state;
           if (decision.abort) return stop('repeated action');
-          messages.push({ role: 'tool', tool_call_id: tc.id, name: fn, content: decision.message });
+          const duplicateOutput = sanitizeToolOutputForProvider(decision.message, provider.key, cfg.webMaxToolOutputChars);
+          messages.push({ role: 'tool', tool_call_id: tc.id, name: fn, content: duplicateOutput });
           logLine('tool duplicate skipped '+fn+historyTag);
           continue;
         }
@@ -1095,7 +1129,8 @@ export async function runExternalCascadeLoop(initialMessages,cfg,baseCwd,routeSt
         executedTools.push(signature);
         logLine('tool '+fn+historyTag);
         if(mutation)effects.push(fn+' '+String(fn==='mcp_call_tool' ? args.server+'/'+args.tool : args.path||'').slice(0,260)+' '+String(output).split('\n')[0].slice(0,200));
-        messages.push({role:'tool',tool_call_id:tc.id,name:fn,content:String(output)});
+        const providerOutput = sanitizeToolOutputForProvider(output, provider.key, cfg.webMaxToolOutputChars);
+        messages.push({role:'tool',tool_call_id:tc.id,name:fn,content:providerOutput});
       }
       if(pictures.length){
         logLine('tool images attached='+pictures.length+historyTag);

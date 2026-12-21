@@ -17,7 +17,14 @@ process.env.WEB_CASCADE_HOME = testHome;
 process.env.WEB_CASCADE_LOG_PATH = join(testHome, 'hook.log');
 
 const hook = await import('../src/web_cascade_hook.mjs');
-const { classifyGatewayFailure, isRetryableGatewayFailure, isMutatingToolCall, evaluateRepeatedAction, runExternalCascadeLoop } = hook;
+const {
+  classifyGatewayFailure,
+  sanitizeToolOutputForProvider,
+  isRetryableGatewayFailure,
+  isMutatingToolCall,
+  evaluateRepeatedAction,
+  runExternalCascadeLoop,
+} = hook;
 
 function response(status, body, headers = {}) {
   return {
@@ -117,6 +124,64 @@ try {
   assert.equal(explicitRetry.until, now + 120000);
   assert.ok(hook.parseRetryAfterMs('120', now) === 120000);
   console.log('PASS error classification: RPH, RPM, quota reset, unknown 429 and real Retry-After');
+
+  const emptyFrame = classifyGatewayFailure({
+    status: 502,
+    now,
+    error: 'upstream returned no content frame (raw 213 bytes)',
+  });
+  assert.equal(emptyFrame.kind, 'upstream_empty_frame');
+  assert.equal(emptyFrame.cooldown, false);
+  assert.equal(emptyFrame.retryable, false);
+  assert.equal(emptyFrame.until, 0);
+  assert.equal(emptyFrame.message, 'Gemini Web 上游返回空帧或断开连接（常见于长上下文叠加大量工具日志触发网页端拒答，非账号限流），已中止且未自动重试以防触发代理熔断；建议压缩上下文（/compact）或切其他模型');
+  assert.equal(emptyFrame.probeMessage, '上游返回空帧/断连（建议压缩上下文或换模型）');
+
+  const streamEof = classifyGatewayFailure({
+    status: 502,
+    now,
+    error: 'StreamGenerate request ended with EOF (HTTP 502)',
+  });
+  assert.equal(streamEof.kind, 'upstream_empty_frame');
+  assert.equal(streamEof.retryable, false);
+
+  const proxyCircuit = classifyGatewayFailure({
+    status: 503,
+    now,
+    error: '代理都在熔断冷却中',
+  });
+  assert.equal(proxyCircuit.kind, 'proxy_circuit');
+  assert.equal(proxyCircuit.cooldown, true);
+  assert.equal(proxyCircuit.retryable, false);
+  assert.equal(proxyCircuit.until, 0);
+  assert.equal(proxyCircuit.message, '本机 Gemini Web 代理已触发熔断冷却（通常由上游连续返回空帧或网络中断引起，非账号额度耗尽），请稍等或到后端管理面板重置代理后重试，未切换模型');
+  assert.equal(proxyCircuit.probeMessage, '代理熔断冷却中（非额度耗尽，请稍等或重置代理）');
+
+  const proxyReset = now + 90000;
+  const proxyCircuitWithReset = classifyGatewayFailure({
+    status: 503,
+    now,
+    resetsAt: proxyReset,
+    error: 'all proxies are in cooldown',
+  });
+  assert.equal(proxyCircuitWithReset.kind, 'proxy_circuit');
+  assert.equal(proxyCircuitWithReset.until, proxyReset);
+  assert.equal(isRetryableGatewayFailure({ status: 0, error: 'upstream returned no content frame' }), false);
+  console.log('PASS empty-frame and proxy-circuit classification: clear non-quota errors, never retryable');
+
+  const noisyOutput = '\x1b[31mred\x1b[0m\x00\x07\tkeep\nline\r';
+  assert.equal(sanitizeToolOutputForProvider(noisyOutput, 'web'), 'red\tkeep\nline\r');
+  const longOutput = 'a'.repeat(6123);
+  const shortenedWebOutput = sanitizeToolOutputForProvider(longOutput, 'web');
+  assert.ok(shortenedWebOutput.startsWith('a'.repeat(6000)));
+  assert.ok(shortenedWebOutput.endsWith('...（已为 Gemini Web 通道截断剩余 123 字符，避免长日志触发上游空帧）'));
+  assert.equal(
+    sanitizeToolOutputForProvider('1234567890', 'gemini-web/gemini-4-neon', 5),
+    '12345...（已为 Gemini Web 通道截断剩余 5 字符，避免长日志触发上游空帧）',
+  );
+  const studioOutput = `\x1b[31m${'s'.repeat(6500)}\x00`;
+  assert.equal(sanitizeToolOutputForProvider(studioOutput, 'studio'), studioOutput);
+  console.log('PASS provider tool-output sanitization: Web cleans and truncates, Studio stays unchanged');
 
   const readOnlyCommands = [
     'Get-Content C:\\temp\\a.txt',
@@ -242,7 +307,55 @@ try {
     assert.equal(config.timeoutMs, 180000);
     assert.equal(config.timeoutRetries, 1);
     assert.equal(config.maxToolRounds, 0);
+    assert.equal(config.webMaxToolOutputChars, 6000);
   }
+
+  const providerRoot = join(testHome, 'provider-output');
+  mkdirSync(providerRoot, { recursive: true });
+  const noisyLog = `\x1b[31mred\x1b[0m\x00${'x'.repeat(6100)}`;
+  writeFileSync(join(providerRoot, 'noisy.log'), noisyLog, 'utf8');
+  const providerBodies = [];
+  let providerAttempt = 0;
+  const providerResult = await runExternalCascadeLoop(
+    [{ role: 'user', content: 'read noisy log' }],
+    {
+      gatewayUrl: 'https://example.invalid/v1/chat/completions',
+      timeoutMs: 180000,
+      timeoutRetries: 1,
+      maxToolRounds: 0,
+      webMaxToolOutputChars: 6000,
+      enableLocalTools: true,
+      vision: { asked: false, seen: new Set() },
+      started: Date.now(),
+      cid: 'provider-output',
+      fetch: async (_url, init) => {
+        providerBodies.push(JSON.parse(init.body));
+        providerAttempt++;
+        return response(200, providerAttempt === 1
+          ? {
+              choices: [{
+                message: {
+                  content: '',
+                  tool_calls: [{ id: 'read-log', type: 'function', function: { name: 'read_file', arguments: JSON.stringify({ path: 'noisy.log' }) } }],
+                },
+                finish_reason: 'tool_calls',
+              }],
+            }
+          : { choices: [{ message: { content: 'done' }, finish_reason: 'stop' }] });
+      },
+    },
+    providerRoot,
+    { mode: 'locked', provider: 'web', model: 'gemini-4-neon', search: true, probe: { status: 'idle', modelId: '', message: '', at: 0, until: 0 } },
+  );
+  assert.equal(providerResult.ok, true);
+  const providerToolMessage = providerBodies.at(-1).messages.find(message => message.role === 'tool');
+  assert.equal(
+    providerToolMessage.content,
+    sanitizeToolOutputForProvider(`1: ${noisyLog}`, 'web', 6000),
+  );
+  assert.doesNotMatch(providerToolMessage.content, /\x1B\[[0-9;]*[A-Za-z]|[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/);
+  assert.match(providerToolMessage.content, /已为 Gemini Web 通道截断剩余 \d+ 字符/);
+  console.log('PASS loop tool output: Web tool results are sanitized before the next gateway request');
 
   const timeoutCalls = [];
   let timeoutAttempt = 0;
@@ -295,6 +408,33 @@ try {
   assert.equal(rphAttempts, 1);
   assert.equal(isRetryableGatewayFailure({ status: 429, error: 'rph limit reached' }), false);
   assert.equal(isRetryableGatewayFailure({ status: 0, error: 'timeout' }), true);
+
+  let emptyFrameAttempts = 0;
+  const emptyFrameResult = await runExternalCascadeLoop(
+    [{ role: 'user', content: 'hi' }],
+    {
+      gatewayUrl: 'https://example.invalid/v1/chat/completions',
+      timeoutMs: 180000,
+      timeoutRetries: 1,
+      maxToolRounds: 0,
+      enableLocalTools: false,
+      vision: { asked: false, seen: new Set() },
+      started: Date.now(),
+      cid: 'empty-frame',
+      fetch: async () => {
+        emptyFrameAttempts++;
+        return response(502, { error: { message: 'upstream returned no content frame (raw 213 bytes)' } });
+      },
+    },
+    testHome,
+    { mode: 'locked', provider: 'web', model: 'gemini-4-neon', search: true, probe: { status: 'idle', modelId: '', message: '', at: 0, until: 0 } },
+  );
+  assert.equal(emptyFrameResult.ok, false);
+  assert.equal(emptyFrameResult.failure.kind, 'upstream_empty_frame');
+  assert.equal(emptyFrameResult.failure.retryable, false);
+  assert.equal(emptyFrameAttempts, 1);
+  assert.match(emptyFrameResult.error, /已中止且未自动重试以防触发代理熔断/);
+  console.log('PASS empty frame: Hook sent exactly one request and returned a clear non-retry explanation');
 
   let quotaAttempts = 0;
   const quotaRetryResult = await runExternalCascadeLoop(

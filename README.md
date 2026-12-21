@@ -43,9 +43,14 @@ flowchart TD
 - **严格模型锁定**：锁定后仅调用所选渠道和模型，遇到限流或连接失败时提示原因。自动模式按 Web → Studio Neon → Studio Helium → Studio Hydrogen → 原生模型的顺序接力，并跳过冷却节点。
 - **原生 Markdown 接力渲染**：外部回复直接呈现在 Antigravity 对话中。
 - **图片透传**：支持本轮 JPEG、PNG、WebP 附件与明确指定的本地图片，通过 `view_image` 工具获取图像。
-- **多轮本地工具**：默认 `maxToolRounds: 0`，取消固定轮次上限；单次请求默认 180 秒，纯超时或瞬时断线可在同模型原地重试一次，整轮仍受 600 秒预算约束。
+- **多轮本地工具**：默认 `maxToolRounds: 0`，取消固定轮次上限；Gemini Web 工具输出默认净化为 6000 字符，可用 `webMaxToolOutputChars` 调整。单次请求默认 180 秒，纯超时或瞬时断线可在同模型原地重试一次，整轮仍受 600 秒预算约束。
 - **轻量自动修复**：Hook 检查 Beautify 补丁标记，兼容的更新经锚点检查、语法校验和备份后重新应用。
 - **一键安装与回滚**：可预览变更，保留已有配置及路由选择，并按本地备份清单恢复。
+
+## v0.2.2 可靠性改进
+
+- 明确区分 Gemini Web 代理熔断冷却与上游空帧/EOF 拒答，两类错误均不自动重试，避免继续累加代理失败计数。
+- Gemini Web 通道移除工具输出中的 ANSI 序列与控制字符，并将单次输出默认限制为 6000 字符；AI Studio 等其他通道保持原样。
 
 ## v0.2.1 可靠性改进
 
@@ -108,7 +113,7 @@ $ctl = Join-Path $env:USERPROFILE '.gemini\config\scripts\cascade_ctl.ps1'
 & $ctl log
 ```
 
-在用户配置目录中编辑 `web_cascade_config.json` 可调整网关、历史长度、工具调用与自动修复。将 `enableLocalTools` 设为 `false` 可关闭本地工具；将 `autoRepairBeautify` 设为 `false` 可关闭自动修复。
+在用户配置目录中编辑 `web_cascade_config.json` 可调整网关、历史长度、工具调用与自动修复。`webMaxToolOutputChars` 控制 Gemini Web 单次工具输出上限，默认 `6000`。将 `enableLocalTools` 设为 `false` 可关闭本地工具；将 `autoRepairBeautify` 设为 `false` 可关闭自动修复。
 
 ## 本地 MCP 桥接（v0.2.0）
 
@@ -148,6 +153,12 @@ magpie plugin options @dorokuma/magpie-gemini-web '{"per_ip_concurrent":5,"per_i
 ```
 
 受管后端会写入 `per_ip_*` 配置并通过官方管理接口热同步，无需重启。旧的无作用域 `magpie-gemini-web` 不识别这些参数，应在 Magpie 插件市场移除旧包并安装新包；已有后端数据、账号和凭据保留。使用旧插件时只修改配置文件通常需要重启后端，且可能被数据库中的运行时配置覆盖。
+
+### Gemini Web 返回 `upstream returned no content frame` 或 `代理都在熔断冷却中`
+
+`upstream returned no content frame` 和 `StreamGenerate ... EOF` 表示上游网页端返回空帧或断开连接。长上下文叠加大量工具日志时更容易触发网页端拒答，这不等于账号额度耗尽。Hook 会立即中止且不在原地重试，以免继续增加代理的 `fail_count` 并触发熔断。先执行 `/compact` 压缩上下文，减少单轮工具日志，或切换到其他模型后重试。
+
+`代理都在熔断冷却中`、`all proxies ... cooldown` 或 `proxy ... circuit` 表示本机 Gemini Web 代理已进入熔断冷却。这通常由上游连续返回空帧或网络中断引起，也不代表账号额度耗尽。等待冷却结束，或在后端管理面板确认后重置代理再重试。如果短暂网络波动导致熔断过于频繁，可在 `@dorokuma/magpie-gemini-web` 的官方配置中调短 `proxy_cooldown_min`，并避免在 Hook 层原地重试。
 
 ## 更新与回滚
 

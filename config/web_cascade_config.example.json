@@ -10,6 +10,7 @@
   "maxToolRounds": 0,
   "maxHistoryMessages": 64,
   "maxHistoryChars": 96000,
+  "webMaxToolOutputChars": 6000,
   "showSourceBadge": true,
   "enableLocalTools": true,
   "autoRepairBeautify": true,

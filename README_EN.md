@@ -40,9 +40,14 @@ flowchart TD
 - Clickable Beautify multi-pool dock with model selection, quota visibility, per-model status and connection probes.
 - Automatic cascade or strict model lock, with AI Studio search enabled by default.
 - Native Markdown rendering of relayed responses and image attachment passthrough.
-- Unlimited tool rounds by default, a 180-second single request timeout, one in-place retry for a pure timeout or transient disconnect, and graceful wrap-up within a 600-second hook budget.
+- Unlimited tool rounds by default, Gemini Web tool output sanitization with a 6,000-character default limit controlled by `webMaxToolOutputChars`, a 180-second single request timeout, one in-place retry for a pure timeout or transient disconnect, and graceful wrap-up within a 600-second hook budget.
 - Lightweight, anchor-verified Beautify repair after compatible updates.
 - One-command installation and manifest-based rollback.
+
+## Reliability improvements in v0.2.2
+
+- Separates Gemini Web proxy-circuit cooldowns from upstream empty-frame or EOF refusals. Neither is retried in place, so the hook does not keep increasing proxy failure counts.
+- Removes ANSI sequences and control characters from Gemini Web tool output and limits each result to 6,000 characters by default. AI Studio and other providers remain unchanged.
 
 ## Reliability improvements in v0.2.1
 
@@ -123,6 +128,12 @@ magpie plugin options @dorokuma/magpie-gemini-web '{"per_ip_concurrent":5,"per_i
 ```
 
 The managed backend persists `per_ip_*` settings and hot-syncs them through its official admin API without a restart. The legacy unscoped `magpie-gemini-web` package does not recognize these options. Remove it in the Magpie plugin market and install the scoped package; existing backend data, accounts and credentials are preserved. With the legacy package, editing the config file usually requires a backend restart and can be overridden by the runtime settings stored in the database.
+
+### Gemini Web returns `upstream returned no content frame` or `代理都在熔断冷却中`
+
+`upstream returned no content frame` and `StreamGenerate ... EOF` mean that the upstream web client returned an empty frame or disconnected. A long context combined with large tool logs makes a web refusal more likely; this does not mean the account quota is exhausted. The hook stops immediately without retrying in place, preventing additional proxy `fail_count` increments from triggering a circuit breaker. Run `/compact` to reduce the context, shorten tool logs, or switch models before retrying.
+
+`代理都在熔断冷却中`, `all proxies ... cooldown`, or `proxy ... circuit` means the local Gemini Web proxy is in circuit-breaker cooldown. Repeated upstream empty frames or network interruptions usually cause this state, which is also separate from account quota. Wait for the cooldown to expire, or reset the proxy from the backend management panel after checking it. If brief network interruptions trip the breaker too often, reduce `proxy_cooldown_min` through the official `@dorokuma/magpie-gemini-web` configuration and keep retries out of the hook layer.
 
 ## Rollback
 
