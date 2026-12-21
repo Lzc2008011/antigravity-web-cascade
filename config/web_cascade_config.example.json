@@ -19,5 +19,29 @@
     "@native",
     "!native"
   ],
-  "nativeToolKeywords": []
+  "nativeToolKeywords": [
+    "查notion", "查我的notion", "搜notion", "读notion", "读取notion",
+    "查询notion", "搜索notion", "notion库", "notion页面",
+    "写入notion", "写到notion", "保存到notion", "保存notion", "同步到notion", "同步notion"
+  ],
+  "mcpBridge": {
+    "enabled": true,
+    "configPath": "",
+    "allowedServers": [],
+    "timeoutMs": 30000,
+    "maxOutputChars": 20000,
+    "cacheTtlMs": 600000,
+    "toolFilters": {},
+    "triggers": {
+      "notion": ["notion"]
+    },
+    "servers": {
+      "notion": {
+        "command": "cmd.exe",
+        "args": ["/d", "/c", "npx", "-y", "@notionhq/notion-mcp-server"],
+        "env": { "NOTION_TOKEN": "${NOTION_TOKEN}" },
+        "requiredEnv": ["NOTION_TOKEN"]
+      }
+    }
+  }
 }

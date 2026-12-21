@@ -25,6 +25,9 @@ flowchart TD
     M --> W[Gemini Web]
     M --> S[AI Studio]
     H --> N[Antigravity native models]
+    H --> B[On-demand MCP bridge]
+    B --> L[Allowlisted local stdio MCP servers]
+    N --> O[Host-managed OAuth MCP servers]
     W --> H
     S --> H
     H --> V[Native Markdown rendering]
@@ -74,6 +77,32 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\doctor.ps1
 ```
 
 Diagnostics use read-only checks and a patch dry-run. The exit code is 1 if any check fails, otherwise 0.
+
+## Local MCP bridge (v0.2.0)
+
+The hook exposes two tools to external models. Use `mcp_list_tools` to list available servers, then supply a `server` and optional `query` to inspect tools and their input schemas. Use `mcp_call_tool` to run a tool with the selected arguments. The hook starts local processes on demand and closes them at the end of the turn. Host-managed OAuth and HTTP servers stay on the native side.
+
+The [example](config/web_cascade_config.example.json) sets `mcpBridge.enabled` to true and leaves `allowedServers` empty. No MCP tools are exposed until a local server is allowed and available. Upgrades preserve existing settings. Merge the example's `mcpBridge` and desired `nativeToolKeywords` into your profile's `.gemini\config\web_cascade_config.json` and keep `enableLocalTools` enabled.
+
+| Setting | Behavior |
+| --- | --- |
+| `configPath`, `servers` | An empty path reads `mcpServers` from the config directory's `mcp_config.json`. Relative paths resolve from the hook directory. Inline entries replace entire definitions with the same name. |
+| `allowedServers`, `toolFilters` | Allow local servers by name. Per-server filters such as `{"local":{"allow":["lookup"],"deny":["delete"]}}` apply to both listing and calling. Deny takes precedence. |
+| `env`, `requiredEnv` | Server environment values support `${ENV_VAR}` expansion. A missing or blank required value excludes that server from discovery, calls and trigger matching. |
+| `triggers` | Map server names to phrases. In smart mode, available servers' triggers take precedence over `nativeToolKeywords`, ignoring case and whitespace. Native lock, explicit prefixes such as `/native` and slash commands have priority. |
+| `timeoutMs`, `maxOutputChars`, `cacheTtlMs` | Defaults are 30 seconds per request, 20,000 characters per call result and 10 minutes for the tool catalog in `scripts/.mcp-tools-cache.json`. |
+
+### Optional Notion example
+
+1. Follow the [Notion MCP Server instructions](https://github.com/makenotion/notion-mcp-server#installation) to create an integration and share the required content. Set `NOTION_TOKEN` in the environment inherited by Antigravity and restart the app. Keep the literal `"${NOTION_TOKEN}"` placeholder in the configuration.
+2. Use the example's `servers.notion` and add `notion` to `allowedServers`. The Windows example runs `npx -y @notionhq/notion-mcp-server` via `cmd.exe`. First use may download the package.
+3. Try `查 Notion` in smart mode. With an available local server the trigger selects the bridge. Without allowlisting or the required token the example keyword selects native handling, where `notion_notion` depends on the host's OAuth authorization. Triggers select a route and never execute a tool by themselves.
+
+Run the offline test from the repository root. It uses a temporary directory and a mock stdio server, with no credentials required. Doctor reports bridge settings and counts without starting or authenticating servers.
+
+```powershell
+node .\tests\test_mcp_bridge.mjs
+```
 
 ## Rollback
 

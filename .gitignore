@@ -11,6 +11,8 @@ server.mjs
 .env.*
 hooks.json
 web_cascade_config.json
+mcp_config.json
+.mcp-tools-cache.json
 cascade-route.json
 beautify-*-manifest.json
 restore-manifest.json

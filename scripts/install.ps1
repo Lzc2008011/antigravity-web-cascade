@@ -173,6 +173,7 @@ try {
 
     Sync-FileItem $hookExample $hookTarget "hooks.json" $hookContent
     Sync-FileItem $configExample (Join-Path $ConfigRoot "web_cascade_config.json") "web_cascade_config.json" $configContent -KeepExisting:(-not $ForceConfig)
+    Sync-FileItem (Join-Path $SourceDir "mcp_bridge.mjs") (Join-Path $ConfigRoot "scripts\mcp_bridge.mjs") "scripts\mcp_bridge.mjs"
     Sync-FileItem (Join-Path $SourceDir "web_cascade_hook.mjs") (Join-Path $ConfigRoot "scripts\web_cascade_hook.mjs") "scripts\web_cascade_hook.mjs"
     Sync-FileItem (Join-Path $SourceDir "cascade_ctl.ps1") (Join-Path $ConfigRoot "scripts\cascade_ctl.ps1") "scripts\cascade_ctl.ps1"
     Sync-FileItem (Join-Path $ExampleDir "cascade-route.example.json") (Join-Path $ConfigRoot "scripts\cascade-route.json") "scripts\cascade-route.json" $null -KeepExisting

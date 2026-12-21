@@ -25,6 +25,9 @@ flowchart TD
     M --> W[Gemini Web]
     M --> S[AI Studio]
     H --> N[Antigravity 原生模型]
+    H --> B[MCP 按需桥接]
+    B --> L[白名单内的本地 stdio MCP]
+    N --> O[宿主管理的 OAuth MCP]
     W --> H
     S --> H
     H --> V[原生 Markdown 渲染]
@@ -99,6 +102,32 @@ $ctl = Join-Path $env:USERPROFILE '.gemini\config\scripts\cascade_ctl.ps1'
 ```
 
 在用户配置目录中编辑 `web_cascade_config.json` 可调整网关、历史长度、工具调用与自动修复。将 `enableLocalTools` 设为 `false` 可关闭本地工具；将 `autoRepairBeautify` 设为 `false` 可关闭自动修复。
+
+## 本地 MCP 桥接（v0.2.0）
+
+Hook 向外部模型提供两个工具。用 `mcp_list_tools` 列出可用服务，指定 `server` 后查看工具名与参数，可用 `query` 筛选。用 `mcp_call_tool` 传入服务名、工具名和参数。Hook 按需启动本地子进程，在本轮结束时关闭。HTTP 和宿主管理的 OAuth 服务交给原生模型处理。
+
+[示例配置](config/web_cascade_config.example.json) 启用了 `mcpBridge.enabled`，但 `allowedServers` 默认为空，此时不会提供 MCP 工具。升级时安装器保留已有配置。要启用桥接，请将示例中的 `mcpBridge` 和所需的 `nativeToolKeywords` 合并到用户目录下的 `.gemini\config\web_cascade_config.json`，保持 `enableLocalTools` 开启。
+
+| 配置 | 作用 |
+| --- | --- |
+| `configPath`、`servers` | 留空路径时读取配置目录下 `mcp_config.json` 的 `mcpServers`。相对路径从 Hook 所在目录解析。内联 `servers` 整项覆盖同名定义。 |
+| `allowedServers`、`toolFilters` | 只允许列出的本地服务。例如 `{"local":{"allow":["lookup"],"deny":["delete"]}}`。发现和调用都执行过滤，拒绝规则优先。 |
+| `env`、`requiredEnv` | 每个服务的 `env` 支持 `${ENV_VAR}`。必需变量缺失或为空时，该服务不参与工具发现、调用和触发词匹配。 |
+| `triggers` | 按服务名配置短语数组。在 smart 模式下，可用服务的触发词优先于 `nativeToolKeywords`，忽略空白和大小写。原生锁定、`/native` 等显式前缀和斜杠命令优先。 |
+| `timeoutMs`、`maxOutputChars`、`cacheTtlMs` | 默认每次请求 30 秒、单次调用结果 20,000 字符、工具目录缓存 10 分钟。缓存保存在 `scripts/.mcp-tools-cache.json`。 |
+
+### 可选示例 · Notion
+
+1. 按 [Notion MCP Server 说明](https://github.com/makenotion/notion-mcp-server#installation) 创建集成，只授权所需内容。将凭据设为启动 Antigravity 的进程可见的环境变量 `NOTION_TOKEN`，重新启动应用。配置中保留字面占位符 `"${NOTION_TOKEN}"`。
+2. 使用示例里的 `servers.notion`，将 `notion` 加入 `allowedServers`。Windows 示例由 `cmd.exe` 运行 `npx -y @notionhq/notion-mcp-server`，首次调用可能需要联网下载包。
+3. 在 smart 模式下输入“查 Notion”。服务可用时走桥接。未放行或缺少变量时，示例关键词让请求回到原生，能否调用 `notion_notion` 取决于宿主的 OAuth 授权。触发词只决定路由，不会自动执行工具。
+
+运行离线测试只需 Node.js。测试使用临时目录和模拟 stdio 服务，无需真实令牌。自检脚本只报告桥接开关和配置数量，无法验证真实服务的授权。
+
+```powershell
+node .\tests\test_mcp_bridge.mjs
+```
 
 ## 更新与回滚
 

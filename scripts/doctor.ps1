@@ -109,6 +109,31 @@ try {
   Write-Result FAIL "web_cascade_config.json 缺失或 JSON 无效"
 }
 
+if (Test-Path -LiteralPath (Join-Path $ConfigRoot "scripts\mcp_bridge.mjs") -PathType Leaf) {
+  Write-Result PASS "scripts\mcp_bridge.mjs 已安装"
+} else {
+  Write-Result FAIL "缺少 scripts\mcp_bridge.mjs，请重跑 install.ps1"
+}
+
+if ($config) {
+  $bridge = $config.mcpBridge
+  if ($null -eq $bridge) {
+    Write-Result PASS "mcpBridge 未配置，默认关闭"
+  } elseif ($bridge -isnot [PSCustomObject] -or $bridge.enabled -isnot [bool] -or
+            ($null -ne $bridge.allowedServers -and $bridge.allowedServers -isnot [array])) {
+    Write-Result WARN "mcpBridge 配置格式无效，请检查 enabled 和 allowedServers"
+  } else {
+    $allowedCount = @($bridge.allowedServers | Where-Object {
+      $_ -is [string] -and $_.Trim()
+    } | Sort-Object -Unique -CaseSensitive).Count
+    $inlineCount = 0
+    if ($bridge.servers -is [PSCustomObject]) {
+      $inlineCount = @($bridge.servers.PSObject.Properties | ForEach-Object { $_.Name }).Count
+    }
+    Write-Result PASS "mcpBridge enabled=$($bridge.enabled), 白名单数量=$allowedCount, 内联服务数量=$inlineCount（未启动服务）"
+  }
+}
+
 $routePath = Join-Path $ConfigRoot "scripts\cascade-route.json"
 if (-not (Test-Path -LiteralPath $routePath -PathType Leaf)) {
   Write-Result WARN "cascade-route.json 缺失"
