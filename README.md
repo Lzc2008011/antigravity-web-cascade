@@ -14,9 +14,9 @@
 
 从 v0.2.3 起，AI Studio 默认收成一行，显示可用数量、锁定模型与联网状态，或「无可用」。点击 ▸ 展开 Neon、Hydrogen、Helium 和联网开关，再点 ▾ 收起。轮询刷新会保留当前选择，Gemini Web 额度和原生剩余区始终可见。
 
-从 v0.2.4 起，Gemini Web 代理熔断时会在 Web 区显示实时倒计时和恢复时刻，旁边提供「重置代理」按钮。存在残留失败分时显示紧凑提示。健康状态不增加控制台高度。重置只调用本机 Gemini Web 后端，不改变当前路由模式或锁定模型，也不会把管理凭据返回给前端。
+Gemini Web 代理熔断时，Web 区显示倒计时和恢复时刻。有残留失败分时显示提示。面板仅查询代理状态。
 
-已有旧版控制台时，先用对应版本的干净 Beautify 文件恢复插件基线，再运行安装器。补丁不会叠加到旧面板上。
+安装器可就地升级具有已知锚点的旧版控制台。遇到 `incompatible` 时，可使用对应 Beautify 版本的干净基线。
 
 ## 架构
 
@@ -44,24 +44,19 @@ flowchart TD
 - **可点击多池控制台**：在 Beautify 左下角选择 Web、Studio 或原生模型，展开查看各池状态，收起时显示当前目标。
 - **逐模型状态与测连**：Web 展示 Magpie 提供的实际额度百分比；Studio 按模型展示可用、冷却、测连及异常状态，仅显示已有数据。
 - **联网开关**：默认开启，控制 AI Studio 是否选择带有 `-search` 后缀的模型。
-- **严格模型锁定**：锁定后仅调用所选渠道和模型，遇到限流或连接失败时提示原因。自动模式按 Web → Studio Neon → Studio Helium → Studio Hydrogen → 原生模型的顺序接力，并跳过冷却节点。
+- **路由与冷却**：严格锁定只调用选定模型，自动模式使用当轮主路由。两种模式和手动测连共享冷却与请求限制。上游失败会中止当轮。
+- **有限自动回退**：尚未执行工具的自动轮次中，Web 空帧或 Web 专属的冷却、熔断、配额与速率失败最多切换到一个可用的 AI Studio 候选；候选失败即中止，不遍历其他 Studio 模型。认证失败和安全挑战阻断全部通道；Web 空帧冷却不影响手动锁定的 Studio。
 - **原生 Markdown 接力渲染**：外部回复直接呈现在 Antigravity 对话中。
 - **图片透传**：支持本轮 JPEG、PNG、WebP 附件与明确指定的本地图片，通过 `view_image` 工具获取图像。
-- **多轮本地工具**：默认 `maxToolRounds: 0`，取消固定轮次上限；Gemini Web 工具输出默认净化为 6000 字符，可用 `webMaxToolOutputChars` 调整。单次请求默认 180 秒，纯超时或瞬时断线可在同模型原地重试一次，整轮仍受 600 秒预算约束。
+- **多轮本地工具**：每轮最多 8 个工具，达到上限后可请求一次无工具总结，整轮最多 10 次推理。历史最多 24 条、36,000 字符，单工具输出最多 3,000 字符，累计最多 12,000 字符。请求体软限 96 KiB。纯文本单次 120 秒，复杂任务单次 180 秒，整轮 540 秒含 45 秒收尾。
 - **轻量自动修复**：Hook 检查 Beautify 补丁标记，兼容的更新经锚点检查、语法校验和备份后重新应用。
 - **一键安装与回滚**：可预览变更，保留已有配置及路由选择，并按本地备份清单恢复。
 
-## v0.2.2 可靠性改进
+## P0-B 可靠性改进
 
-- 明确区分 Gemini Web 代理熔断冷却与上游空帧/EOF 拒答，两类错误均不自动重试，避免继续累加代理失败计数。
-- Gemini Web 通道移除工具输出中的 ANSI 序列与控制字符，并将单次输出默认限制为 6000 字符；AI Studio 等其他通道保持原样。
-
-## v0.2.1 可靠性改进
-
-- 区分本机 RPH、RPM、账号或模型配额与实际 `Retry-After`，没有真实恢复时间时不显示倒计时。
-- 只读命令和只读 MCP 查询不参与写操作防重；重复写操作前两次返回跳过提示，连续三次才中止本轮。
-- Beautify「测连」合并同模型并发请求并复用 10 秒内结果，无倒计时冷却直接显示原因。
-- 严格锁定模式可在有效冷却期内快速返回，不发起新请求；手动「测连」仍可强制复测。
+- 模型选择和联网开关只保存路由。手动测连使用共享的限流、配额和冷却准入，30 秒超时显示结果未知。
+- 路由更新采用原子替换并检查修订号。路由文件损坏时停止接力，原文件留供恢复。
+- 请求和网关报告的模型身份分开记录。缺少证据时标为未知，严格锁定要求身份验证通过。用 `modelAliases` 或 `thinkingTwins` 登记已知映射，键为请求模型 ID，值为对应的报告模型 ID。副作用工具尝试执行后发生异常时，本轮终止并列出需要核对的操作。
 
 ## 环境要求
 
@@ -117,7 +112,7 @@ $ctl = Join-Path $env:USERPROFILE '.gemini\config\scripts\cascade_ctl.ps1'
 & $ctl log
 ```
 
-在用户配置目录中编辑 `web_cascade_config.json` 可调整网关、历史长度、工具调用与自动修复。`webMaxToolOutputChars` 控制 Gemini Web 单次工具输出上限，默认 `6000`。将 `enableLocalTools` 设为 `false` 可关闭本地工具；将 `autoRepairBeautify` 设为 `false` 可关闭自动修复。
+在用户配置目录中编辑 `web_cascade_config.json` 可调整网关和历史等设置。将 `enableLocalTools` 设为 `false` 可关闭本地工具，将 `autoRepairBeautify` 设为 `false` 可关闭自动修复。P0-B 关闭自动重试，示例配置保持 `webMultiTurn: false`。
 
 ## 本地 MCP 桥接（v0.2.0）
 
@@ -150,21 +145,11 @@ node .\tests\test_reliability.mjs
 
 ### Gemini Web 返回 `ip_slot_full: rph limit reached`
 
-这表示本机 Gemini Web 后端的单 IP 每小时请求上限已满，账号本身仍可能有余量。默认值为并发 5、每分钟 30、每小时 80。可在 `@dorokuma/magpie-gemini-web` 0.23.0 或更新版的 Magpie 参数区调整，也可使用官方 CLI：
-
-```powershell
-magpie plugin options @dorokuma/magpie-gemini-web '{"per_ip_concurrent":5,"per_ip_rpm":30,"per_ip_rph":180}'
-```
-
-受管后端会写入 `per_ip_*` 配置并通过官方管理接口热同步，无需重启。旧的无作用域 `magpie-gemini-web` 不识别这些参数，应在 Magpie 插件市场移除旧包并安装新包；已有后端数据、账号和凭据保留。使用旧插件时只修改配置文件通常需要重启后端，且可能被数据库中的运行时配置覆盖。
+本机 Gemini Web 后端的单 IP 小时配额已经用完。请等待滚动窗口释放，再重新发起请求。P0-A 的后端参数为 `per_ip_rpm=6`、`per_ip_rph=60`、`per_ip_concurrent=1`、`retry_attempts=1`、`retry_on_timeout=false`、`proxy_cooldown_min=5`。由后端管理运行时配置，安装脚本管理仓库自己的 Hook 和面板文件。
 
 ### Gemini Web 返回 `upstream returned no content frame` 或 `代理都在熔断冷却中`
 
-`upstream returned no content frame` 和 `StreamGenerate ... EOF` 表示上游网页端返回空帧或断开连接。长上下文叠加大量工具日志时更容易触发网页端拒答，这不等于账号额度耗尽。Hook 会立即中止且不在原地重试，以免继续增加代理的 `fail_count` 并触发熔断。先执行 `/compact` 压缩上下文，减少单轮工具日志，或切换到其他模型后重试。
-
-`代理都在熔断冷却中`、`all proxies ... cooldown` 或 `proxy ... circuit` 表示本机 Gemini Web 代理已进入熔断冷却。这通常由上游连续返回空帧或网络中断引起，也不代表账号额度耗尽。Hook 会读取本机管理接口，按 `last_used + proxy_cooldown_min` 计算真实恢复时间。也可以在左下角控制台点「重置代理」立即清除失败分并恢复代理，路由模式与模型锁定保持不变。
-
-单代理部署推荐使用 `retry_attempts=1` 和 `proxy_cooldown_min=1`。前者让一次客户端调用最多记一个代理失败分，避免后端内部重试把唯一的代理迅速推过熔断阈值。后者缩短冷却验证周期。可通过 Gemini Web 后端官方管理接口热更新，无需修改路由。管理地址默认是 `http://127.0.0.1:8083`，需要时可在配置中用 `geminiWebAdminUrl` 指向同机回环端口；Hook 和 Beautify 只读取运行时用户目录中的管理凭据，查询失败时静默降级。
+空帧和 EOF 表示上游未返回完整回复，具体原因未知。共享冷却依次为首次 60 秒、连续第二次 5 分钟、半开时再失败 15 分钟。面板显示后端报告的熔断状态和可计算的恢复时间。等待正常路由恢复可用后，再重新发起请求。
 
 ## 更新与回滚
 

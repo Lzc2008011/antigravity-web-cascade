@@ -3,6 +3,7 @@
   "provider": "web",
   "model": "gemini-4-neon",
   "search": true,
+  "revision": 0,
   "updatedAt": 0,
   "probe": {
     "status": "idle",

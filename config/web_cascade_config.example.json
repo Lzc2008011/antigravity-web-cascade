@@ -7,11 +7,13 @@
   "quotasUrl": "http://127.0.0.1:3425/v1/magpie/quotas",
   "model": "group/neon-web-first",
   "timeoutMs": 180000,
-  "timeoutRetries": 1,
-  "maxToolRounds": 0,
-  "maxHistoryMessages": 64,
-  "maxHistoryChars": 96000,
-  "webMaxToolOutputChars": 6000,
+  "timeoutRetries": 0,
+  "maxToolRounds": 8,
+  "maxHistoryMessages": 24,
+  "maxHistoryChars": 36000,
+  "webMaxToolOutputChars": 3000,
+  "webEmptyFrameCooldownMs": 60000,
+  "webMultiTurn": false,
   "showSourceBadge": true,
   "enableLocalTools": true,
   "autoRepairBeautify": true,
@@ -23,9 +25,21 @@
     "!native"
   ],
   "nativeToolKeywords": [
-    "查notion", "查我的notion", "搜notion", "读notion", "读取notion",
-    "查询notion", "搜索notion", "notion库", "notion页面",
-    "写入notion", "写到notion", "保存到notion", "保存notion", "同步到notion", "同步notion"
+    "查notion",
+    "查我的notion",
+    "搜notion",
+    "读notion",
+    "读取notion",
+    "查询notion",
+    "搜索notion",
+    "notion库",
+    "notion页面",
+    "写入notion",
+    "写到notion",
+    "保存到notion",
+    "保存notion",
+    "同步到notion",
+    "同步notion"
   ],
   "mcpBridge": {
     "enabled": true,
@@ -36,15 +50,35 @@
     "cacheTtlMs": 600000,
     "toolFilters": {},
     "triggers": {
-      "notion": ["notion"]
+      "notion": [
+        "notion"
+      ]
     },
     "servers": {
       "notion": {
         "command": "cmd.exe",
-        "args": ["/d", "/c", "npx", "-y", "@notionhq/notion-mcp-server"],
-        "env": { "NOTION_TOKEN": "${NOTION_TOKEN}" },
-        "requiredEnv": ["NOTION_TOKEN"]
+        "args": [
+          "/d",
+          "/c",
+          "npx",
+          "-y",
+          "@notionhq/notion-mcp-server"
+        ],
+        "env": {
+          "NOTION_TOKEN": "${NOTION_TOKEN}"
+        },
+        "requiredEnv": [
+          "NOTION_TOKEN"
+        ]
       }
     }
-  }
+  },
+  "plainTextTimeoutMs": 120000,
+  "turnDeadlineMs": 540000,
+  "finalizationReserveMs": 45000,
+  "webMaxTotalToolOutputChars": 12000,
+  "webMaxPayloadBytes": 98304,
+  "maxExternalInferences": 10,
+  "modelAliases": {},
+  "thinkingTwins": {}
 }

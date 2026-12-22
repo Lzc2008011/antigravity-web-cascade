@@ -14,9 +14,9 @@ Native Markdown rendering with the bottom-left control dock.
 
 In v0.2.3, AI Studio starts collapsed. Its single line shows the available count, the locked model and search status, or that no models are available. Click ▸ to reveal Neon, Hydrogen, Helium and the search toggle. Click ▾ to collapse. Polling preserves your choice while Web and native quotas stay visible.
 
-Since v0.2.4, a Gemini Web circuit-breaker cooldown shows a live countdown and recovery time in the Web section, with a compact **Reset proxy** button beside it. Residual failure counts appear as a compact hint. Healthy state adds no dock height. Resetting calls only the local Gemini Web backend, leaves the current route mode and locked model unchanged, and never returns admin credentials to the frontend.
+The Gemini Web section displays the proxy circuit-breaker status and a countdown when a recovery time is available. The dock reads proxy status.
 
-If you already have an older dock, restore the clean files for your Beautify version before installing. The patcher will not overlay an older dock.
+The installer can upgrade older docks with known anchors in place. If it reports `incompatible`, use a clean baseline for your Beautify version.
 
 ## Architecture
 
@@ -42,23 +42,19 @@ flowchart TD
 ## Features
 
 - Clickable Beautify multi-pool dock with model selection, quota visibility, per-model status and connection probes.
-- Automatic cascade or strict model lock, with AI Studio search enabled by default.
+- Automatic routing or strict model lock, with AI Studio search enabled by default. Both modes share admission with manual probes. Upstream failures stop the turn.
+- **Bounded automatic fallback**: When automatic routing has executed no tools, a Web empty frame or Web-scoped cooldown, circuit, quota, or rate-limit failure can switch to at most one available AI Studio candidate. If that candidate fails, the turn stops without trying another Studio model. Authentication failures and security challenges block every channel, while a Web empty-frame cooldown does not block a manually locked Studio model.
 - Native Markdown rendering of relayed responses and image attachment passthrough.
-- Unlimited tool rounds by default, Gemini Web tool output sanitization with a 6,000-character default limit controlled by `webMaxToolOutputChars`, a 180-second single request timeout, one in-place retry for a pure timeout or transient disconnect, and graceful wrap-up within a 600-second hook budget.
+- Up to 8 tool calls and one tool-free summary within 10 inference calls per turn. History is limited to 24 messages and 36,000 characters. Tool output is limited to 3,000 characters per result and 12,000 in total. The request body has a 96 KiB soft limit. Plain-text calls have a 120-second timeout, complex calls have 180 seconds, and the 540-second turn deadline includes 45 seconds for wrap-up.
 - Lightweight, anchor-verified Beautify repair after compatible updates.
 - One-command installation and manifest-based rollback.
 
-## Reliability improvements in v0.2.2
+## P0-B reliability improvements
 
-- Separates Gemini Web proxy-circuit cooldowns from upstream empty-frame or EOF refusals. Neither is retried in place, so the hook does not keep increasing proxy failure counts.
-- Removes ANSI sequences and control characters from Gemini Web tool output and limits each result to 6,000 characters by default. AI Studio and other providers remain unchanged.
-
-## Reliability improvements in v0.2.1
-
-- Distinguishes local RPH, RPM, account or model quota limits and real `Retry-After` values. Missing recovery times no longer produce a countdown.
-- Read-only commands and MCP queries do not participate in write-repeat detection. The first two duplicate writes receive a skip message; three consecutive repeats stop the turn.
-- Beautify probes merge in-flight requests and reuse results for 10 seconds. Cooldowns without a timestamp show their reason directly.
-- Strict lock mode returns promptly during a valid cooldown without sending a request. The manual Probe button still forces a new check.
+- Model selection and search toggles save route settings. Manual probes share quota, rate-limit, and cooldown admission. A 30-second timeout gives an unknown result.
+- Route updates use atomic replacement and revision checks. An invalid route file stops routing and stays available for recovery.
+- Requested and reported identities are recorded separately. Missing evidence is reported as unknown. Strict model locks require verified identity. Register known mappings in `modelAliases` or `thinkingTwins`, using the requested model ID as the key and the reported model ID as the value. If a tool might have had side effects before the turn fails, the hook stops the turn and lists the attempted operations.
+- Automatic retries are disabled. The example configuration keeps `webMultiTurn: false`.
 
 ## Requirements and installation
 
@@ -125,21 +121,11 @@ node .\tests\test_reliability.mjs
 
 ### Gemini Web returns `ip_slot_full: rph limit reached`
 
-This means the local Gemini Web backend reached its per-IP hourly request cap. The account can still have quota. The defaults are 5 concurrent requests, 30 RPM and 80 RPH. In `@dorokuma/magpie-gemini-web` 0.23.0 or newer, adjust them in Magpie's options or use the official CLI:
-
-```powershell
-magpie plugin options @dorokuma/magpie-gemini-web '{"per_ip_concurrent":5,"per_ip_rpm":30,"per_ip_rph":180}'
-```
-
-The managed backend persists `per_ip_*` settings and hot-syncs them through its official admin API without a restart. The legacy unscoped `magpie-gemini-web` package does not recognize these options. Remove it in the Magpie plugin market and install the scoped package; existing backend data, accounts and credentials are preserved. With the legacy package, editing the config file usually requires a backend restart and can be overridden by the runtime settings stored in the database.
+The local Gemini Web backend reached its per-IP hourly cap. Wait for the rolling window to release capacity before submitting a new request. P0-A backend settings are `per_ip_rpm=6`, `per_ip_rph=60`, `per_ip_concurrent=1`, `retry_attempts=1`, `retry_on_timeout=false`, and `proxy_cooldown_min=5`. The backend manages its runtime settings. The repository installer manages the hook and dock.
 
 ### Gemini Web returns `upstream returned no content frame` or `代理都在熔断冷却中`
 
-`upstream returned no content frame` and `StreamGenerate ... EOF` mean that the upstream web client returned an empty frame or disconnected. A long context combined with large tool logs makes a web refusal more likely; this does not mean the account quota is exhausted. The hook stops immediately without retrying in place, preventing additional proxy `fail_count` increments from triggering a circuit breaker. Run `/compact` to reduce the context, shorten tool logs, or switch models before retrying.
-
-`代理都在熔断冷却中`, `all proxies ... cooldown`, or `proxy ... circuit` means the local Gemini Web proxy is in circuit-breaker cooldown. Repeated upstream empty frames or network interruptions usually cause this state, which is also separate from account quota. The hook reads the local admin API and calculates the real recovery time as `last_used + proxy_cooldown_min`. The **Reset proxy** button in the bottom-left dock immediately clears the failure score and restores the proxy without changing the route mode or locked model.
-
-For a single-proxy deployment, use `retry_attempts=1` and `proxy_cooldown_min=1`. One client request can then record at most one proxy failure instead of letting internal retries push the only proxy across the breaker threshold. The shorter cooldown provides a faster recovery check. Hot-update these values through the Gemini Web backend's official admin API. The admin URL defaults to `http://127.0.0.1:8083`; an optional loopback-only `geminiWebAdminUrl` setting is supported. The hook and Beautify read the runtime user profile's local admin credential at call time and quietly fall back when the API is unavailable.
+An empty frame or EOF means the upstream response was incomplete and its cause is unknown. The shared cooldown is 60 seconds after the first failure, five minutes after the second consecutive failure, and 15 minutes after a failed half-open request. The dock shows backend cooldown status and any available recovery time. Submit a new request once the authorized route is available.
 
 ## Rollback
 

@@ -109,10 +109,13 @@ try {
   Write-Result FAIL "web_cascade_config.json 缺失或 JSON 无效"
 }
 
-if (Test-Path -LiteralPath (Join-Path $ConfigRoot "scripts\mcp_bridge.mjs") -PathType Leaf) {
-  Write-Result PASS "scripts\mcp_bridge.mjs 已安装"
-} else {
-  Write-Result FAIL "缺少 scripts\mcp_bridge.mjs，请重跑 install.ps1"
+$stateModulePath = Join-Path $ConfigRoot "scripts\cascade_state.mjs"
+foreach ($file in @("mcp_bridge.mjs", "cascade_state.mjs")) {
+  if (Test-Path -LiteralPath (Join-Path $ConfigRoot "scripts\$file") -PathType Leaf) {
+    Write-Result PASS "scripts\$file 已安装"
+  } else {
+    Write-Result FAIL "缺少 scripts\$file，请重跑 install.ps1"
+  }
 }
 
 if ($config) {
@@ -136,14 +139,18 @@ if ($config) {
 
 $routePath = Join-Path $ConfigRoot "scripts\cascade-route.json"
 if (-not (Test-Path -LiteralPath $routePath -PathType Leaf)) {
-  Write-Result WARN "cascade-route.json 缺失"
+  Write-Result FAIL "cascade-route.json 缺失，接力无法启用"
 } else {
   try {
-    $route = Read-Json $routePath
+    if (-not $nodeCmd) { throw "Missing Node" }
+    $routeCheck = "import { pathToFileURL } from 'node:url'; const { readCascadeRoute } = await import(pathToFileURL(process.argv[1])); console.log(JSON.stringify(readCascadeRoute(process.argv[2])));"
+    $routeJson = & node --input-type=module -e $routeCheck -- $stateModulePath $routePath 2>$null
+    if ($LASTEXITCODE -ne 0) { throw "Invalid route" }
+    $route = ($routeJson | Out-String) | ConvertFrom-Json
     Write-Result PASS "cascade-route.json 有效"
-    Write-Host "  mode=$(Format-Setting $route.mode), provider=$(Format-Setting $route.provider), model=$(Format-Setting $route.model), search=$(Format-Setting $route.search)"
+    Write-Host "  mode=$(Format-Setting $route.mode), provider=$(Format-Setting $route.provider), model=$(Format-Setting $route.model), search=$(Format-Setting $route.search), revision=$(Format-Setting $route.revision)"
   } catch {
-    Write-Result FAIL "cascade-route.json JSON 无效"
+    Write-Result FAIL "共享路由模块无法读取并验证 cascade-route.json"
   }
 }
 

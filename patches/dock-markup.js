@@ -22,12 +22,13 @@
       const tone=cooling?'wc-proxy-cooldown':'wc-proxy-residual';
       const title=String(proxyStatus.lastError||'').trim()||(cooling?'本地 Gemini Web 代理处于熔断冷却':'本地 Gemini Web 代理存在失败记录');
       return '<div class="wc-proxy-bar '+tone+'" title="'+escHtml(title)+'" role="status">'+
-        '<span class="wc-proxy-copy">'+label+'</span>'+
-        '<button type="button" class="wc-proxy-reset" data-wc-act="reset-proxy" aria-label="重置 Gemini Web 代理">重置代理</button></div>';
+        '<span class="wc-proxy-copy">'+label+'</span></div>';
     };
     const wcProbeStatusLabel=(probe,reset='')=>{
       const message=String(probe?.message||'').trim();
       if(probe?.status==='probing')return message||'测连中…';
+      if(probe?.status==='unknown')return message||'测连结果未知';
+      if(probe?.status==='ok')return message||'已连通';
       if(probe?.status==='cooldown')return message&&message!=='冷却中'?message:'冷却中'+reset;
       return '连接失败：'+String(message||'未知原因').replace(/^连接失败：?/,'');
     };
@@ -58,7 +59,7 @@
     const studioRows=studioModels.map(model=>{
       const selected=lockedStudio&&routeModel===model.id;
       const stateText=wcModelStateLabel(model,model.until?fmtDockReset(new Date(model.until).toISOString()):'');
-      const tone=model.state==='冷却中'||model.state==='测连中'?'wc-amber':model.state==='不可用'?'wc-red':'wc-ready';
+      const tone=['冷却中','测连中','结果未知'].includes(model.state)?'wc-amber':model.state==='不可用'?'wc-red':'wc-ready';
       const tip='AI Studio · '+model.label+' · '+stateText+(model.probeMsg?' · '+model.probeMsg:'');
       return '<button type="button" class="q-row wc-studio-row'+(selected?' on':'')+' '+tone+'" data-wc-act="select-model" data-wc-provider="studio" data-wc-model="'+escHtml(model.id)+'" aria-pressed="'+selected+'" title="'+escHtml(tip)+'">'+
         '<div class="q-top"><span class="q-lbl wc-model-name"><i class="wc-model-dot"></i>'+escHtml(model.label)+'</span><span class="wc-model-state">'+escHtml(stateText)+'</span></div>'+
@@ -66,7 +67,7 @@
     }).join('');
     const studioUsage='<div class="wc-usage">今日 '+escHtml(studio.usage||'—')+(studio.usage?' tokens':'用量未返回')+'</div>';
     const routeActions=routeMode==='locked'
-      ?'<div class="wc-route-acts"><button type="button" class="wc-act" data-wc-act="probe">测连</button><button type="button" class="wc-act" data-wc-act="auto">自动</button></div>'
+      ?'<div class="wc-route-acts"><button type="button" class="wc-act" data-wc-act="probe"'+(probe.status==='probing'&&Date.now()-probe.at<35000?' disabled':'')+'>测连</button><button type="button" class="wc-act" data-wc-act="auto">自动</button></div>'
       :lockedNative
         ?'<div class="wc-route-acts"><button type="button" class="wc-act" data-wc-act="auto">自动</button></div>'
         :'';

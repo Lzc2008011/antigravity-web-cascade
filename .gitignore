@@ -13,6 +13,8 @@ hooks.json
 web_cascade_config.json
 mcp_config.json
 .mcp-tools-cache.json
+web_sessions/
 cascade-route.json
+cascade-admission.json
 beautify-*-manifest.json
 restore-manifest.json

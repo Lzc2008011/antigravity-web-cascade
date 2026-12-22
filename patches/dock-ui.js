@@ -1,5 +1,6 @@
 
     const wc=telemetry?.cascadeDock||{};
+    const routeError=wc.routeError||'';
     const routeState=wc.routeState||{};
     const lastRoute=wc.lastRoute||wc.route||null;
     const web=wc.web||{}, studio=wc.studio||{};
@@ -28,6 +29,7 @@
     const studioModels=studio.models||[];
     const studioReady=studioModels.filter(m=>m.state==='可用').length;
     const studioSummary=(()=>{
+      if(lockedStudio&&studioModels.some(m=>m.id===routeModel&&m.state==='结果未知'))return '结果未知';
       if(studioReady)return lockedStudio
         ?routeLabel+(routeSearch?' (联网)':' (未联网)')
         :studioReady+'/'+studioModels.length+' 可用';
@@ -39,21 +41,21 @@
       return '无可用 ('+fmtDockReset(new Date(first).toISOString()).split(' · ')[0]+')';
     })();
     const routeWithSearch=lockedStudio&&routeSearch?' (联网)':'';
-    const routeModeLabel=wc.enabled===false?'接力已关':lockedNative?'原生直通':routeMode==='locked'?'已锁':'自动接力';
-    const autoName=lastRoute?.label||(lastRoute?.key==='studio'?'AI Studio':lastRoute?.key==='web'?'Gemini Web':lastRoute?.key==='native'?'反重力原生':'Web → Studio → 原生');
-    const routeName=lockedNative?'反重力原生':routeMode==='locked'?(providerName+' · '+routeLabel+routeWithSearch):autoName;
+    const routeModeLabel=routeError?'接力已停止':wc.enabled===false?'接力已关':lockedNative?'原生直通':routeMode==='locked'?'已锁':'自动接力';
+    const autoName=lastRoute?.label||(lastRoute?.key==='studio'?'AI Studio':lastRoute?.key==='web'?'Gemini Web':lastRoute?.key==='native'?'反重力原生':'Gemini Web');
+    const routeName=routeError||(lockedNative?'反重力原生':routeMode==='locked'?(providerName+' · '+routeLabel+routeWithSearch):autoName);
     const routeTitle=routeModeLabel+' · '+routeName+(routeState.updatedAt?'  '+timeText(routeState.updatedAt):'')+
       (lastRoute?.at?'&#10;最近回复：'+(lastRoute.label||lastRoute.key)+'  '+timeText(lastRoute.at):'')+
-      '&#10;自动顺序：Gemini Web → AI Studio → 反重力原生';
-    const wcMini=wc.enabled===false?'接力已关':lockedNative?'原生':routeMode==='locked'
+      (routeError?'':'&#10;自动接力沿用当前配置中的路由设置');
+    const wcMini=routeError?'路由异常':wc.enabled===false?'接力已关':lockedNative?'原生':routeMode==='locked'
       ?(routeProvider==='studio'?'Studio·'+modelMini(routeModel):'Web·'+routeLabel)
       :'自动';
     const probeRelevant=routeMode==='locked'&&probe.modelId&&(
       (routeProvider==='studio'&&String(probe.modelId).startsWith('ai-studio/'+routeModel))||
       (routeProvider==='web'&&probe.modelId==='gemini-web/'+routeModel)
     );
-    const probeAlert=probeRelevant&&['probing','cooldown','error'].includes(probe.status);
-    const wcMiniAlert=probeAlert&&['cooldown','error'].includes(probe.status);
+    const probeAlert=probeRelevant&&['probing','ok','cooldown','error','unknown'].includes(probe.status);
+    const wcMiniAlert=Boolean(routeError)||probeAlert&&['cooldown','error','unknown'].includes(probe.status);
     const syncCascadeProxyCountdown=root=>{
       if(wcProxyTimer){clearInterval(wcProxyTimer);wcProxyTimer=0;}
       if(!proxyStatus?.inCooldown||!(Number(proxyStatus.cooldownUntil)>Date.now()))return;
@@ -81,23 +83,19 @@
             el.setAttribute('aria-expanded',String(!wcStudioCollapsed));
             root.getElementById('wcStudioBody').hidden=wcStudioCollapsed;
           }
-          else if(act==='select-model')invokeSidecar({action:'cascadeSelectModel',provider:el.getAttribute('data-wc-provider'),model:el.getAttribute('data-wc-model')||undefined});
-          else if(act==='auto')invokeSidecar({action:'cascadeSetAuto'});
-          else if(act==='probe')invokeSidecar({action:'cascadeProbe'});
-          else if(act==='toggle-search')invokeSidecar({action:'cascadeToggleSearch'});
-          else if(act==='reset-proxy'){
-            el.disabled=true;
-            el.textContent='重置中…';
-            invokeSidecarAsync({action:'cascadeResetProxy'},12000).then(result=>{
-              if(!result?.ok)throw new Error('reset failed');
-              el.textContent='已重置';
-              showToast('已重置',false);
-              invokeSidecar({action:'refreshTelemetry'});
-            }).catch(()=>{
-              el.disabled=false;
-              el.textContent='重置代理';
-              showToast('重置代理失败，请稍后重试',true);
-            });
+          else if(!routeError){
+            const actions={
+              'select-model':'cascadeSelectModel',auto:'cascadeSetAuto',
+              probe:'cascadeProbe','toggle-search':'cascadeToggleSearch',
+            };
+            if(!Object.hasOwn(actions,act))return;
+            invokeSidecarAsync({
+              action:actions[act],revision:routeState.revision,
+              provider:el.getAttribute('data-wc-provider'),
+              model:el.getAttribute('data-wc-model')||undefined,
+            },act==='probe'?40000:5000).then(result=>{
+              if(!result?.ok)showToast(result?.error||'接力操作失败，请刷新后重试',true);
+            }).catch(()=>showToast('接力操作结果未知，请刷新状态',true));
           }
         };
       }

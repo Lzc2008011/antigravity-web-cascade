@@ -1,12 +1,11 @@
 import assert from 'node:assert/strict';
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { MCP_META_TOOLS, loadMcpBridgeConfig, createMcpBridgeSession } from '../src/mcp_bridge.mjs';
 import { executeMcpTool, shouldPassthroughToNative } from '../src/web_cascade_hook.mjs';
 
-const root = mkdtempSync(join(tmpdir(), 'cascade-mcp-'));
+const root = mkdtempSync(fileURLToPath(new URL('./.cascade-mcp-', import.meta.url)));
 const scripts = join(root, 'scripts');
 const trace = join(root, 'events.jsonl');
 const events = () => readFileSync(trace, 'utf8').trim().split('\n').map(line => JSON.parse(line));
@@ -91,7 +90,7 @@ try {
   console.log('PASS tools/call, null arguments, env expansion, error redaction and truncation');
 
   // Exercise the same relative imports after installation without touching the user profile.
-  for (const name of ['mcp_bridge.mjs', 'web_cascade_hook.mjs']) {
+  for (const name of ['mcp_bridge.mjs', 'cascade_state.mjs', 'web_cascade_hook.mjs']) {
     copyFileSync(new URL('../src/' + name, import.meta.url), join(scripts, name));
   }
   const installed = await import(pathToFileURL(join(scripts, 'web_cascade_hook.mjs')));

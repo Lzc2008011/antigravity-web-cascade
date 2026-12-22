@@ -11,9 +11,6 @@
         .wc-proxy-bar {display:flex;align-items:center;gap:5px;min-width:0;margin-top:4px;padding:3px 5px;border-radius:6px;border:1px solid color-mix(in srgb,var(--wc-warn) 28%,transparent);background:color-mix(in srgb,var(--wc-warn) 10%,transparent);color:var(--wc-warn);font-size:9.5px;font-weight:650;line-height:1.25}
         .wc-proxy-cooldown {color:#d55b4f;border-color:color-mix(in srgb,#d55b4f 32%,transparent);background:color-mix(in srgb,#d55b4f 9%,transparent)}
         .wc-proxy-copy {flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-        .wc-proxy-reset {flex-shrink:0;border:1px solid currentColor;background:transparent;color:inherit;border-radius:5px;padding:1px 5px;font:inherit;font-size:9px;font-weight:750;cursor:pointer}
-        .wc-proxy-reset:hover {background:color-mix(in srgb,currentColor 12%,transparent)}
-        .wc-proxy-reset:disabled {opacity:.62;cursor:wait}
         .wc-pool {min-height:16px}
         .wc-pool .hd-left {font-size:11px;font-weight:700;gap:5px}
         .wc-pool.wc-active .hd-left {color:var(--wc-color)}

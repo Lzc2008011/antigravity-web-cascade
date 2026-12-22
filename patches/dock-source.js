@@ -1,4 +1,4 @@
-// Cascade dock. Read only local model, quota, route, and event caches.
+// Cascade dock P0-B: route changes are local and probes are explicit.
 const cascadeDockRuntime = (() => {
   const runtimeHome = process.env.WEB_CASCADE_HOME || homedir();
   const configRoot = join(runtimeHome, '.gemini', 'config');
@@ -7,14 +7,10 @@ const cascadeDockRuntime = (() => {
   const routePath = join(scripts, 'cascade-route.json');
   const eventsPath = join(scripts, 'web_cascade.log');
   const modelsUrl = 'http://127.0.0.1:3425/v1/models';
-  const gatewayUrl = 'http://127.0.0.1:3425/v1/chat/completions';
   const proxyAdminFallback = 'http://127.0.0.1:8083';
   const proxyFailThreshold = 5;
   const modelTtlMs = 30_000;
-  const probeRecentMs = 10_000;
   const memory = new Map();
-  const inFlightProbes = new Map();
-  const recentProbes = new Map();
   const fallbackModels = {
     web: ['gemini-4-neon', 'gemini-4-hydrogen'],
     studio: [
@@ -28,14 +24,7 @@ const cascadeDockRuntime = (() => {
     'gemini-4-hydrogen': 'Hydrogen',
     'gemini-helium': 'Helium',
   };
-  const defaultRoute = () => ({
-    mode: 'auto',
-    provider: 'web',
-    model: 'gemini-4-neon',
-    search: true,
-    updatedAt: 0,
-    probe: { status: 'idle', modelId: '', message: '', at: 0, until: 0 },
-  });
+  const stateModule = () => cascadeImport(join(scripts, 'cascade_state.mjs'));
   let modelCache = {
     at: 0,
     promise: null,
@@ -199,12 +188,11 @@ const cascadeDockRuntime = (() => {
     };
   }
 
-  async function proxyAdminJson(base, token, path, method = 'GET') {
+  async function proxyAdminJson(base, token, path) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 1800);
     try {
       const res = await fetch(base + path, {
-        method,
         headers: { Authorization: `Bearer ${token}` },
         redirect: 'error',
         signal: controller.signal,
@@ -251,58 +239,20 @@ const cascadeDockRuntime = (() => {
     }
   }
 
-  async function resetProxy() {
-    try {
-      const current = await proxyStatus();
-      if (!current || !current.proxyId) return { ok: false, proxyStatus: current };
-      const secrets = JSON.parse(
-        readFileSync(join(runtimeHome, '.local', 'share', 'magpie-gemini-web', 'secrets.json'), 'utf8').replace(/^\uFEFF/, ''),
-      );
-      const token = String(secrets.adminToken || secrets.admin_token || '').trim();
-      if (!token) return { ok: false, proxyStatus: current };
-      await proxyAdminJson(proxyAdminOrigin(), token, `/admin/api/proxies/${current.proxyId}/reset`, 'POST');
-      return { ok: true, proxyStatus: await proxyStatus() };
-    } catch {
-      return { ok: false, proxyStatus: null };
-    }
+  async function readRoute() {
+    const { readCascadeRoute } = await stateModule();
+    return readCascadeRoute(routePath);
   }
 
-  function normalizeRoute(raw) {
-    const base = defaultRoute();
-    const route = raw && typeof raw === 'object' ? raw : {};
-    const modes = new Set(['locked', 'auto', 'native']);
-    const providers = new Set(['web', 'studio', 'native']);
-    const probeStatuses = new Set(['idle', 'probing', 'ok', 'cooldown', 'error']);
-    const p = route.probe && typeof route.probe === 'object' ? route.probe : {};
-    const provider = providers.has(route.provider) ? route.provider : base.provider;
-    return {
-      mode: provider === 'native' ? 'native' : modes.has(route.mode) ? route.mode : base.mode,
-      provider,
-      model: typeof route.model === 'string' && route.model.trim() ? route.model.trim() : base.model,
-      search: route.search !== false,
-      updatedAt: Number(route.updatedAt) || 0,
-      probe: {
-        status: probeStatuses.has(p.status) ? p.status : 'idle',
-        modelId: String(p.modelId || ''),
-        message: String(p.message || ''),
-        at: Number(p.at) || 0,
-        until: Number(p.until) || 0,
-      },
-    };
-  }
-
-  function readRoute() {
-    return cached(routePath, (raw) => normalizeRoute(JSON.parse(raw)), defaultRoute());
-  }
-
-  function writeRoute(route) {
-    const next = normalizeRoute({ ...route, updatedAt: Date.now() });
-    try {
-      cascadeMkdirSync(scripts, { recursive: true });
-      cascadeWriteFileSync(routePath, JSON.stringify(next, null, 2) + '\n', 'utf8');
-      memory.delete(routePath);
-    } catch {}
-    return next;
+  async function changeRoute(changes, onTick, expectedRevision) {
+    const { IDLE_PROBE, readCascadeRoute, writeCascadeRoute } = await stateModule();
+    const current = readCascadeRoute(routePath);
+    const revision = expectedRevision ?? current.revision;
+    if (revision !== current.revision) return { ok: false, error: '路由已更新，请刷新后重试' };
+    const next = writeCascadeRoute(routePath, revision, { ...changes(current), probe: IDLE_PROBE });
+    if (!next) return { ok: false, error: '路由已更新，请刷新后重试' };
+    onTick();
+    return { ok: true, route: next };
   }
 
   function resolveModelId(route) {
@@ -411,18 +361,12 @@ const cascadeDockRuntime = (() => {
       .reduce((max, w) => Math.max(max, w.until), 0);
   }
 
-  function webCooldownUntil(web, now = Date.now()) {
-    return (web?.slots || [])
-      .filter((slot) => Number(slot.pct) <= 0 && Date.parse(slot.resetTime || '') > now)
-      .reduce((max, slot) => Math.max(max, Date.parse(slot.resetTime) || 0), 0);
-  }
-
   function probeForModel(route, studioModelId, now) {
-    const probe = route.probe || defaultRoute().probe;
+    const probe = route.probe || {};
     const base = normalizeBaseModel(studioModelId);
     const probeBase = normalizeBaseModel(probe.modelId);
     if (!probe.modelId || !/^ai-studio\//i.test(probe.modelId) || !base || probeBase !== base) return null;
-    if (probe.status === 'probing' || probe.status === 'error') return probe;
+    if (['probing', 'error', 'unknown'].includes(probe.status)) return probe;
     if (probe.status === 'cooldown' && (!probe.until || probe.until > now)) return probe;
     if (probe.status === 'ok' && probe.at >= 0) return probe;
     return null;
@@ -436,7 +380,11 @@ const cascadeDockRuntime = (() => {
       let cooling = false;
       let until = quotaUntil;
       let probeMsg = '';
-      if (probe?.status === 'probing') {
+      if (quotaUntil) {
+        state = '冷却中';
+        cooling = true;
+        probeMsg = '冷却中';
+      } else if (probe?.status === 'probing') {
         state = '测连中';
         probeMsg = probe.message || '测连中…';
       } else if (probe?.status === 'error') {
@@ -451,10 +399,9 @@ const cascadeDockRuntime = (() => {
         state = '可用';
         until = 0;
         probeMsg = probe.message || '已连通';
-      } else if (quotaUntil) {
-        state = '冷却中';
-        cooling = true;
-        probeMsg = '冷却中';
+      } else if (probe?.status === 'unknown') {
+        state = '结果未知';
+        probeMsg = probe.message || '测连结果未知';
       } else if (studio?.issue) {
         state = '不可用';
         probeMsg = '账号或配额状态异常';
@@ -473,10 +420,15 @@ const cascadeDockRuntime = (() => {
   }
 
   async function snapshot(cid) {
+    let routeState;
+    try {
+      routeState = await readRoute();
+    } catch {
+      return { cid, enabled: false, routeError: '路由文件无法读取，接力已停止' };
+    }
     void refreshModels();
     const now = Date.now();
     const cards = cached(quotaPath, readCards, {});
-    const routeState = readRoute();
     const webCard = cards['gemini-web'];
     const studioCard = cards['ai-studio'];
     const pause = (key) => {
@@ -534,279 +486,75 @@ const cascadeDockRuntime = (() => {
     };
   }
 
-  function retryAfterMs(value, now = Date.now()) {
-    const raw = String(value || '').trim();
-    if (/^\d+$/.test(raw)) return Math.max(0, Number(raw) * 1000);
-    const at = Date.parse(raw);
-    return Number.isFinite(at) ? Math.max(0, at - now) : 0;
-  }
-
-  function recoveryText(until) {
-    const date = new Date(Number(until));
-    if (!Number.isFinite(date.getTime())) return '';
-    const pad = (value) => String(value).padStart(2, '0');
-    return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
-  }
-
-  function probeFailure(res, body, quotaUntil, now = Date.now()) {
-    const raw = String(body || '');
-    let payload = {};
-    const start = raw.indexOf('{');
-    if (start >= 0) {
-      try {
-        const parsed = JSON.parse(raw.slice(start));
-        if (parsed && typeof parsed === 'object') payload = parsed;
-      } catch {}
-    }
-    const nested = payload?.error && typeof payload.error === 'object' ? payload.error : {};
-    const code = String(nested.code || payload.code || '');
-    const type = String(nested.type || payload.type || '');
-    const detail = String(nested.message || (typeof payload.error === 'string' ? payload.error : '') || payload.message || payload.detail || '');
-    const lower = [raw, code, type, detail].join(' ').toLowerCase();
-    const delay = retryAfterMs(res?.headers?.get?.('retry-after') || '', now);
-    const realUntil = Math.max(delay > 0 ? now + delay : 0, Number(quotaUntil) > now ? Number(quotaUntil) : 0);
-    if (/ip_slot_full|rph\s+limit\s+reached|all\s+proxy\s+slots\s+full|per_ip_rph/i.test(lower)) {
-      return {
-        status: 'cooldown',
-        until: 0,
-        message: '本机 Gemini Web 后端单 IP 每小时请求上限已满（账号仍有余量），需等待过去 1 小时内的请求逐步释放，未切换模型',
-      };
-    }
-    if (/rpm\s+limit|per[\s_-]*minute\s+limit|per_ip_rpm/i.test(lower)) {
-      return {
-        status: 'cooldown',
-        until: realUntil,
-        message: '触发每分钟速率限制（RPM），请稍等约 1 分钟后重试',
-      };
-    }
-    if (/quota|usage\s+limit|insufficient[_\s-]*quota|resource_exhausted|resets?\s+in/i.test(lower)) {
-      if (realUntil) {
-        return {
-          status: 'cooldown',
-          until: realUntil,
-          message: `账号或模型配额已耗尽（预计 ${recoveryText(realUntil)} 恢复）`,
-        };
-      }
-      return {
-        status: 'cooldown',
-        until: 0,
-        message: '账号或模型配额受限（未返回精确恢复时间）',
-      };
-    }
-    if (res?.status === 429) {
-      return {
-        status: 'cooldown',
-        until: realUntil,
-        message: realUntil
-          ? `请求受限（预计 ${recoveryText(realUntil)} 恢复）`
-          : '请求受限（未返回精确恢复时间）',
-      };
-    }
-    if (res?.status) return { status: 'error', until: 0, message: `网关返回 HTTP ${res.status}` };
-    return {
-      status: 'error',
-      until: 0,
-      message: (detail || raw).replace(/\s+/g, ' ').trim().slice(0, 120) || '网络请求失败',
-    };
-  }
-
-  function probeModel(route, onTick, force = false) {
-    const target = resolveModelId(route);
-    if (!target) return Promise.resolve(null);
-    if (inFlightProbes.has(target)) return inFlightProbes.get(target);
-    const tick = () => {
-      if (typeof onTick === 'function') onTick();
-    };
-    if (!force) {
-      const recent = recentProbes.get(target);
-      const elapsed = recent ? Date.now() - recent.at : Number.POSITIVE_INFINITY;
-      if (recent && elapsed >= 0 && elapsed < probeRecentMs) {
-        writeRoute({ ...route, probe: { ...recent.probe } });
-        tick();
-        return Promise.resolve(recent.probe);
-      }
-    }
-    const job = (async () => {
-      const cards = cached(quotaPath, readCards, {});
-      const modelName = target.replace(/^ai-studio\//, '');
-      const quotaUntil = route.provider === 'studio'
-        ? cooldownFor(cards['ai-studio'], modelName, Date.now())
-        : route.provider === 'web'
-          ? webCooldownUntil(cards['gemini-web'], Date.now())
-          : 0;
-      if (!force && quotaUntil) {
-        const probe = { status: 'cooldown', modelId: target, message: '冷却中', at: Date.now(), until: quotaUntil };
-        writeRoute({ ...route, probe });
-        tick();
-        return probe;
-      }
-      writeRoute({
-        ...route,
-        probe: { status: 'probing', modelId: target, message: '测连中…', at: Date.now(), until: 0 },
-      });
-      tick();
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 15000);
-      let status = 'error';
-      let message = '';
-      let until = 0;
-      try {
-        const res = await fetch(gatewayUrl, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-Client-Name': 'antigravity-web-cascade-dock-probe',
-          },
-          body: JSON.stringify({
-            model: target,
-            messages: [{ role: 'user', content: 'hi' }],
-            max_tokens: 4,
-            stream: false,
-          }),
-          signal: controller.signal,
-        });
-        const raw = await res.text();
-        if (res.ok) {
-          try {
-            const data = JSON.parse(raw);
-            if (Array.isArray(data?.choices) && data.choices.length) {
-              status = 'ok';
-              message = '已连通';
-            } else {
-              message = '响应缺少 choices';
-            }
-          } catch {
-            message = '响应不是有效 JSON';
-          }
-        } else {
-          const freshCards = cached(quotaPath, readCards, {});
-          const freshUntil = route.provider === 'studio'
-            ? cooldownFor(freshCards['ai-studio'], modelName, Date.now())
-            : webCooldownUntil(freshCards['gemini-web'], Date.now());
-          const failure = probeFailure(res, raw, freshUntil, Date.now());
-          status = failure.status;
-          message = failure.message;
-          until = failure.until;
-        }
-      } catch (err) {
-        message = err?.name === 'AbortError' ? '测连超时' : `连接失败：${String(err?.message || err).slice(0, 100)}`;
-      } finally {
-        clearTimeout(timer);
-      }
-      const probe = { status, modelId: target, message, at: Date.now(), until };
-      recentProbes.set(target, { at: probe.at, probe: { ...probe } });
-      const latest = readRoute();
-      if (latest.mode === 'locked' && resolveModelId(latest) === target) {
-        writeRoute({ ...latest, probe });
-        tick();
-      }
-      return probe;
-    })();
-    inFlightProbes.set(target, job);
-    const clear = () => {
-      if (inFlightProbes.get(target) === job) inFlightProbes.delete(target);
-    };
-    job.then(clear, clear);
-    return job;
-  }
-
-  function selectModel(provider, model, onTick) {
-    const current = readRoute();
+  function selectModel(provider, model, onTick, expectedRevision) {
     if (provider === 'native') {
-      const next = writeRoute({ ...current, mode: 'native', provider: 'native', model: '', search: current.search });
-      onTick();
-      return { ok: true, route: next };
+      return changeRoute(() => ({ mode: 'native', provider: 'native', model: '' }), onTick, expectedRevision);
     }
     if (provider !== 'web' && provider !== 'studio') return { ok: false, error: '无效渠道' };
     const base = normalizeBaseModel(model);
     if (!/^[a-z0-9][a-z0-9._-]*$/i.test(base)) return { ok: false, error: '无效模型' };
-    const next = writeRoute({ ...current, mode: 'locked', provider, model: base, search: current.search });
-    void probeModel(next, onTick, false);
-    return { ok: true, route: next, modelId: resolveModelId(next) };
+    return changeRoute(() => ({ mode: 'locked', provider, model: base }), onTick, expectedRevision);
   }
 
-  function setAuto(onTick) {
-    const current = readRoute();
-    const next = writeRoute({
-      ...current,
-      mode: 'auto',
-      provider: 'web',
-      model: 'gemini-4-neon',
-      search: true,
-      probe: { status: 'idle', modelId: '', message: '', at: 0, until: 0 },
+  function setAuto(onTick, expectedRevision) {
+    return changeRoute(() => ({
+      mode: 'auto', provider: 'web', model: 'gemini-4-neon', search: true,
+    }), onTick, expectedRevision);
+  }
+
+  function toggleSearch(onTick, expectedRevision) {
+    return changeRoute((current) => ({ search: !current.search }), onTick, expectedRevision);
+  }
+
+  async function forceProbe(onTick, expectedRevision) {
+    const { readCascadeRoute, writeCascadeRoute } = await stateModule();
+    const current = readCascadeRoute(routePath);
+    if (expectedRevision !== undefined && current.revision !== expectedRevision) {
+      return { ok: false, error: '路由已更新，请刷新后重试' };
+    }
+    if (current.mode !== 'locked') return { ok: false, error: '请先锁定需要测连的模型' };
+    const at = Date.now();
+    if (current.probe.status === 'cooldown' && current.probe.until > at) {
+      return { ok: false, error: current.probe.message || '锁定路由仍在冷却中' };
+    }
+    if (current.probe.status === 'probing' && at - current.probe.at < 35_000) {
+      return { ok: false, error: '已有测连正在进行' };
+    }
+    const modelId = resolveModelId(current);
+    const pending = writeCascadeRoute(routePath, current.revision, {
+      probe: { status: 'probing', modelId, message: '测连中…', at, until: 0 },
     });
+    if (!pending) return { ok: false, error: '路由已更新，请刷新后重试' };
     onTick();
-    return { ok: true, route: next };
+    let result;
+    try {
+      const { probeLockedRoute } = await cascadeImport(join(scripts, 'web_cascade_hook.mjs'));
+      result = await probeLockedRoute({ configRoot, routePath, expectedRevision: pending.revision });
+    } catch {
+      result = { status: 'unknown', message: '测连结果未知', until: 0 };
+    }
+    const probe = { modelId, ...result, at: Date.now() };
+    if (!writeCascadeRoute(routePath, pending.revision, { probe })) {
+      return { ok: false, error: '测连期间路由已更新' };
+    }
+    onTick();
+    return { ok: true, probe };
   }
 
-  function toggleSearch(onTick) {
-    const current = readRoute();
-    const next = writeRoute({ ...current, search: !current.search });
-    if (next.mode === 'locked' && next.provider === 'studio') void probeModel(next, onTick, true);
-    else onTick();
-    return { ok: true, route: next, search: next.search };
-  }
-
-  function forceProbe(onTick) {
-    const current = readRoute();
-    if (current.mode !== 'locked') return { ok: false, error: '仅锁定模型可强制测连' };
-    void probeModel(current, onTick, true);
-    return { ok: true, modelId: resolveModelId(current) };
-  }
-
-  return {
-    snapshot,
-    selectModel,
-    setAuto,
-    toggleSearch,
-    forceProbe,
-    refreshModels,
-    readRoute,
-    resolveModelId,
-    probeModel,
-    probeFailure,
-    proxyStatus,
-    resetProxy,
-  };
+  return { snapshot, selectModel, setAuto, toggleSearch, forceProbe, refreshModels, readRoute, proxyStatus };
 })();
 
-const cascadeDockSnapshot = async (cid) => cascadeDockRuntime.snapshot(cid);
+const cascadeDockSnapshot = (cid) => cascadeDockRuntime.snapshot(cid);
 
 function cascadeDockHandleInvoke(payload = {}, onTick = () => {}) {
-  if (payload.action === 'cascadeSelectModel') {
-    return {
-      replyId: payload.replyId,
-      silent: true,
-      data: cascadeDockRuntime.selectModel(payload.provider, payload.model, onTick),
-    };
-  }
-  if (payload.action === 'cascadeSetAuto') {
-    return {
-      replyId: payload.replyId,
-      silent: true,
-      data: cascadeDockRuntime.setAuto(onTick),
-    };
-  }
-  if (payload.action === 'cascadeToggleSearch') {
-    return {
-      replyId: payload.replyId,
-      silent: true,
-      data: cascadeDockRuntime.toggleSearch(onTick),
-    };
-  }
-  if (payload.action === 'cascadeProbe') {
-    return {
-      replyId: payload.replyId,
-      silent: true,
-      data: cascadeDockRuntime.forceProbe(onTick),
-    };
-  }
-  if (payload.action === 'cascadeResetProxy') {
-    return cascadeDockRuntime.resetProxy().then((data) => ({
-      replyId: payload.replyId,
-      silent: true,
-      data,
-    }));
-  }
-  return null;
+  const actions = {
+    cascadeSelectModel: () => cascadeDockRuntime.selectModel(payload.provider, payload.model, onTick, payload.revision),
+    cascadeSetAuto: () => cascadeDockRuntime.setAuto(onTick, payload.revision),
+    cascadeToggleSearch: () => cascadeDockRuntime.toggleSearch(onTick, payload.revision),
+    cascadeProbe: () => cascadeDockRuntime.forceProbe(onTick, payload.revision),
+  };
+  if (!Object.hasOwn(actions, payload.action)) return null;
+  return Promise.resolve().then(actions[payload.action]).catch(() => ({
+    ok: false, error: '无法更新路由，请检查路由文件后刷新',
+  })).then((data) => ({ replyId: payload.replyId, silent: true, data }));
 }

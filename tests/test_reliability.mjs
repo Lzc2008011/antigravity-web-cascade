@@ -1,18 +1,27 @@
 import assert from 'node:assert/strict';
 import {
+  copyFileSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  rmdirSync,
   rmSync,
   statSync,
+  utimesSync,
   writeFileSync,
 } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { spawnSync } from 'node:child_process';
+import { mock } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import * as cascadeState from '../src/cascade_state.mjs';
 import { join } from 'node:path';
 
-const testHome = mkdtempSync(join(tmpdir(), 'cascade-reliability-'));
+const testHome = mkdtempSync(fileURLToPath(new URL('./.cascade-reliability-', import.meta.url)));
 const originalHome = process.env.WEB_CASCADE_HOME;
 const originalLog = process.env.WEB_CASCADE_LOG_PATH;
+const originalFetch = globalThis.fetch;
+globalThis.fetch = async () => assert.fail('Unmocked network request');
 process.env.WEB_CASCADE_HOME = testHome;
 process.env.WEB_CASCADE_LOG_PATH = join(testHome, 'hook.log');
 
@@ -26,7 +35,15 @@ const {
   isRetryableGatewayFailure,
   isMutatingToolCall,
   evaluateRepeatedAction,
+  buildPromptCacheKey,
+  webSessionCachePath,
+  sanitizeMessagesForSessionCache,
+  trimHistoryWithHysteresis,
+  loadWebSessionMessages,
+  saveWebSessionMessages,
+  clearWebSessionMessages,
   runExternalCascadeLoop,
+  probeLockedRoute,
 } = hook;
 
 function response(status, body, headers = {}) {
@@ -39,21 +56,12 @@ function response(status, body, headers = {}) {
   };
 }
 
-function responseHeaders(values = {}) {
-  return {
-    ok: true,
-    status: 200,
-    headers: { get: name => values[String(name).toLowerCase()] || '' },
-    async text() { return '{"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]}'; },
-    async json() { return { choices: [{ message: { content: 'ok' }, finish_reason: 'stop' }] }; },
-  };
-}
-
-function loadDockRuntime(root, fetchImpl, clock) {
+function loadDockRuntime(root, fetchImpl, clock, probe = probeLockedRoute) {
   const scripts = join(root, '.gemini', 'config', 'scripts');
   mkdirSync(scripts, { recursive: true });
   mkdirSync(join(root, '.config', 'magpie'), { recursive: true });
   writeFileSync(join(root, '.config', 'magpie', 'quotas.json'), '{}');
+  writeFileSync(join(scripts, 'cascade-route.json'), JSON.stringify(lockedRoute));
   const source = readFileSync(new URL('../patches/dock-source.js', import.meta.url), 'utf8');
   class StubDate extends Date {
     constructor(...args) {
@@ -66,7 +74,7 @@ function loadDockRuntime(root, fetchImpl, clock) {
   StubDate.UTC = Date.UTC;
   const factory = new Function(
     'process', 'homedir', 'join', 'statSync', 'readFileSync', 'cascadeOpen', 'cascadeRead',
-    'cascadeClose', 'cascadeMkdirSync', 'cascadeWriteFileSync', 'Buffer', 'fetch', 'Date',
+    'cascadeClose', 'Buffer', 'fetch', 'Date', 'cascadeImport',
     `${source}\nreturn cascadeDockRuntime;`,
   );
   return factory(
@@ -78,11 +86,10 @@ function loadDockRuntime(root, fetchImpl, clock) {
     () => 0,
     () => 0,
     () => {},
-    mkdirSync,
-    writeFileSync,
     Buffer,
     fetchImpl,
     StubDate,
+    async path => path.endsWith('cascade_state.mjs') ? cascadeState : { probeLockedRoute: probe },
   );
 }
 
@@ -90,6 +97,102 @@ function writeAdminFixture(root) {
   const dataDir = join(root, '.local', 'share', 'magpie-gemini-web');
   mkdirSync(dataDir, { recursive: true });
   writeFileSync(join(dataDir, 'secrets.json'), JSON.stringify({ adminToken: 'fixture-test-value' }));
+}
+
+const lockedRoute = { mode: 'locked', provider: 'web', model: 'gemini-4-neon', search: true, revision: 0 };
+const studioRoute = { ...lockedRoute, provider: 'studio' };
+const toAuto = { ...lockedRoute, mode: 'auto' };
+const studioNeon = 'ai-studio/gemini-4-neon-search';
+const studioHelium = 'ai-studio/gemini-helium-search';
+const mockGateway = 'http://127.0.0.1:3425/v1/chat/completions';
+
+function writeStudioQuota(root, now, windows = []) {
+  const dir = join(root, '.config', 'magpie');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'quotas.json'), JSON.stringify({
+    studio: { quota: { provider: 'ai-studio', readAt: new Date(now).toISOString(),
+      windows: [{ aside: true, display: '账号就绪' }, ...windows] } },
+  }));
+}
+
+function reply(model, headers) {
+  return response(200, { model, choices: [{ message: { content: 'done' }, finish_reason: 'stop' }] }, headers);
+}
+
+function modelResponse(model, headers) {
+  return async () => reply(model, headers);
+}
+
+function toolCall(id, name, args) {
+  return { id, type: 'function', function: { name, arguments: JSON.stringify(args) } };
+}
+
+function toolReply(model, calls) {
+  return response(200, { model, choices: [{ message: { content: '', tool_calls: calls }, finish_reason: 'tool_calls' }] });
+}
+
+function makeFixture(name) {
+  const root = join(testHome, name);
+  const configRoot = join(root, '.gemini', 'config');
+  const stateDir = join(configRoot, 'scripts');
+  const routePath = join(stateDir, 'cascade-route.json');
+  mkdirSync(stateDir, { recursive: true });
+  writeFileSync(routePath, JSON.stringify(lockedRoute));
+  writeFileSync(join(configRoot, 'web_cascade_config.json'), JSON.stringify({
+    enabled: true, autoRepairBeautify: false, gatewayUrl: mockGateway, enableLocalTools: true,
+  }));
+  return {
+    root, configRoot, stateDir, routePath,
+    ask(fetchImpl, options = {}, route = lockedRoute, messages = [{ role: 'user', content: 'please answer' }]) {
+      return runExternalCascadeLoop(messages, {
+        gatewayUrl: mockGateway,
+        cid: name,
+        stateDir,
+        home: root,
+        enableLocalTools: true,
+        vision: { asked: false, seen: new Set() },
+        started: options.now?.() ?? Date.now(),
+        fetch: fetchImpl,
+        ...options,
+      }, root, route);
+    },
+  };
+}
+
+function cliMockGateway() {
+  let calls = 0;
+  return async (_url, init) => {
+    calls++;
+    const { model } = JSON.parse(init.body);
+    if (calls > 2) throw new Error('unexpected replay');
+    if (calls === 2) return new Response(JSON.stringify({ error: { message: 'upstream returned no content frame' } }), { status: 502 });
+    return new Response(JSON.stringify({
+      model, choices: [{ finish_reason: 'tool_calls', message: { content: '', tool_calls: [
+        { id: 'write', type: 'function', function: { name: 'write_file', arguments: '{"path":"out.txt","content":"once"}' } },
+      ] } }],
+    }));
+  };
+}
+
+function runHookProcess(fixture, mockFetchFactory, expectedRequests) {
+  for (const name of ['web_cascade_hook.mjs', 'mcp_bridge.mjs', 'cascade_state.mjs']) {
+    copyFileSync(new URL('../src/' + name, import.meta.url), join(fixture.stateDir, name));
+  }
+  const preload = `const fixtureFetch = (${mockFetchFactory.toString()})(); globalThis.fetch = (...args) => {
+    process.stderr.write('MOCK gateway request\\n');
+    return fixtureFetch(...args);
+  };`;
+  const output = spawnSync(process.execPath, ['--import', 'data:text/javascript,' + encodeURIComponent(preload), join(fixture.stateDir, 'web_cascade_hook.mjs')], {
+    cwd: fixture.root, encoding: 'utf8', timeout: 5000,
+    env: { ...process.env, WEB_CASCADE_HOME: fixture.root },
+    input: JSON.stringify({
+      conversationId: 'cli-fixture', cwd: fixture.root, invocationNum: 0, lastUserInput: '请把 once 写入 out.txt',
+    }),
+  });
+  assert.ifError(output.error);
+  assert.equal(output.status, 0, output.stderr);
+  assert.equal((output.stderr.match(/MOCK gateway request/g) || []).length, expectedRequests, output.stderr);
+  return JSON.parse(output.stdout);
 }
 
 try {
@@ -142,11 +245,11 @@ try {
     error: 'upstream returned no content frame (raw 213 bytes)',
   });
   assert.equal(emptyFrame.kind, 'upstream_empty_frame');
-  assert.equal(emptyFrame.cooldown, false);
+  assert.equal(emptyFrame.cooldown, true);
   assert.equal(emptyFrame.retryable, false);
   assert.equal(emptyFrame.until, 0);
-  assert.equal(emptyFrame.message, 'Gemini Web 上游返回空帧或断开连接（常见于长上下文叠加大量工具日志触发网页端拒答，非账号限流），已中止且未自动重试以防触发代理熔断；建议压缩上下文（/compact）或切其他模型');
-  assert.equal(emptyFrame.probeMessage, '上游返回空帧/断连（建议压缩上下文或换模型）');
+  assert.match(emptyFrame.message, /具体原因未知|原因未知/);
+  assert.doesNotMatch(emptyFrame.probeMessage, /上下文|换模型/);
 
   const streamEof = classifyGatewayFailure({
     status: 502,
@@ -155,6 +258,9 @@ try {
   });
   assert.equal(streamEof.kind, 'upstream_empty_frame');
   assert.equal(streamEof.retryable, false);
+  const cnResumeEmpty = classifyGatewayFailure({ status: 502, now, error: 'Gemini Web: upstream error: 续接无内容帧（会话可能已失效，raw 214 字节） (HTTP 502)' });
+  assert.equal(cnResumeEmpty.kind, 'upstream_empty_frame');
+  assert.equal(cnResumeEmpty.retryable, false);
 
   const proxyCircuit = classifyGatewayFailure({
     status: 503,
@@ -165,8 +271,8 @@ try {
   assert.equal(proxyCircuit.cooldown, true);
   assert.equal(proxyCircuit.retryable, false);
   assert.equal(proxyCircuit.until, 0);
-  assert.equal(proxyCircuit.message, '本机 Gemini Web 代理已触发熔断冷却（通常由上游连续返回空帧或网络中断引起，非账号额度耗尽），请稍等或到后端管理面板重置代理后重试，未切换模型');
-  assert.equal(proxyCircuit.probeMessage, '代理熔断冷却中（非额度耗尽，请稍等或重置代理）');
+  assert.doesNotMatch(proxyCircuit.message, /重置代理/);
+  assert.doesNotMatch(proxyCircuit.probeMessage, /重置代理/);
 
   const proxyReset = now + 90000;
   const proxyCircuitWithReset = classifyGatewayFailure({
@@ -218,7 +324,7 @@ try {
   assert.equal(realCooldown.remainingSec, 48);
   assert.match(realCooldown.message, /还需约 48 秒/);
   assert.match(realCooldown.message, /恢复/);
-  assert.match(realCooldown.message, /「重置代理」/);
+  assert.doesNotMatch(realCooldown.message, /重置代理/);
 
   const atDeadline = computeProxyCooldown(
     { id: 1, fail_count: 5, last_used: Math.floor(proxyNow / 1000) },
@@ -254,22 +360,20 @@ try {
   }, { fetchImpl: offlineFetch, home: offlineRoot, now: proxyNow, cfg: {} });
   assert.equal(offlineFailure.kind, 'proxy_circuit');
   assert.equal(offlineFailure.until, 0);
-  assert.equal(offlineFailure.message, '本机 Gemini Web 代理已触发熔断冷却（通常由上游连续返回空帧或网络中断引起，非账号额度耗尽），请稍等或到后端管理面板重置代理后重试，未切换模型');
+  assert.doesNotMatch(offlineFailure.message, /重置代理/);
   console.log('PASS proxy cooldown: live deadline, 48s copy, threshold boundary and unreachable fallback');
 
   const noisyOutput = '\x1b[31mred\x1b[0m\x00\x07\tkeep\nline\r';
   assert.equal(sanitizeToolOutputForProvider(noisyOutput, 'web'), 'red\tkeep\nline\r');
   const longOutput = 'a'.repeat(6123);
   const shortenedWebOutput = sanitizeToolOutputForProvider(longOutput, 'web');
-  assert.ok(shortenedWebOutput.startsWith('a'.repeat(6000)));
-  assert.ok(shortenedWebOutput.endsWith('...（已为 Gemini Web 通道截断剩余 123 字符，避免长日志触发上游空帧）'));
-  assert.equal(
-    sanitizeToolOutputForProvider('1234567890', 'gemini-web/gemini-4-neon', 5),
-    '12345...（已为 Gemini Web 通道截断剩余 5 字符，避免长日志触发上游空帧）',
-  );
+  assert.ok(shortenedWebOutput.startsWith('a'.repeat(2900)));
+  assert.ok(shortenedWebOutput.length <= 3000);
+  assert.doesNotMatch(shortenedWebOutput, /触发上游空帧/);
+  assert.ok(sanitizeToolOutputForProvider('1234567890', 'gemini-web/gemini-4-neon', 5).length <= 5);
   const studioOutput = `\x1b[31m${'s'.repeat(6500)}\x00`;
-  assert.equal(sanitizeToolOutputForProvider(studioOutput, 'studio'), studioOutput);
-  console.log('PASS provider tool-output sanitization: Web cleans and truncates, Studio stays unchanged');
+  assert.ok(sanitizeToolOutputForProvider(studioOutput, 'studio').length <= 3000);
+  console.log('PASS provider tool-output sanitization: per-result ceiling and Web control-character sanitization');
 
   const readOnlyCommands = [
     'Get-Content C:\\temp\\a.txt',
@@ -315,433 +419,562 @@ try {
   assert.equal(third.blocked, true);
   assert.equal(third.abort, true);
 
-  const toolCalls = (id, args) => ({
-    choices: [{
-      message: {
-        content: '',
-        tool_calls: [{ id, type: 'function', function: { name: 'write_file', arguments: JSON.stringify(args) } }],
-      },
-      finish_reason: 'tool_calls',
-    }],
+  console.log('PASS repeated action classifier and existing host tool categories');
+
+  const example = JSON.parse(readFileSync(new URL('../config/web_cascade_config.example.json', import.meta.url), 'utf8'));
+  for (const [key, value] of Object.entries({
+    timeoutMs: 180000, timeoutRetries: 0, plainTextTimeoutMs: 120000,
+    maxToolRounds: 8, maxHistoryMessages: 24, maxHistoryChars: 36000,
+    webMaxToolOutputChars: 3000, webMaxTotalToolOutputChars: 12000, webMaxPayloadBytes: 98304,
+    webEmptyFrameCooldownMs: 60000, webMultiTurn: false, turnDeadlineMs: 540000, finalizationReserveMs: 45000,
+  })) assert.equal(example[key], value, key);
+
+  const race = makeFixture('route-race');
+  const original = cascadeState.readCascadeRoute(race.routePath);
+  const routeLock = race.routePath + '.lock';
+  mkdirSync(routeLock);
+  assert.throws(() => cascadeState.writeCascadeRoute(race.routePath, original.revision, { search: false }), /lock timeout/);
+  assert.equal(cascadeState.readCascadeRoute(race.routePath).revision, original.revision);
+  const staleAt = new Date(Date.now() - 7000);
+  const liveOwner = join(routeLock, `owner-${process.pid}-1234`);
+  mkdirSync(liveOwner);
+  utimesSync(routeLock, staleAt, staleAt);
+  assert.throws(() => cascadeState.writeCascadeRoute(race.routePath, original.revision, { search: false }), /lock timeout/);
+  rmdirSync(liveOwner);
+  const exited = spawnSync(process.execPath, ['-e', ''], { timeout: 5000 });
+  assert.equal(exited.status, 0);
+  mkdirSync(join(routeLock, `owner-${exited.pid}-1234`));
+  utimesSync(routeLock, staleAt, staleAt);
+  const committed = cascadeState.writeCascadeRoute(race.routePath, original.revision, { search: false });
+  assert.equal(existsSync(routeLock), false);
+  const admissionPath = cascadeState.admissionPathFor(race.routePath);
+  mkdirSync(admissionPath + '.lock');
+  utimesSync(admissionPath + '.lock', staleAt, staleAt);
+  const recovered = cascadeState.admitWeb(admissionPath, now);
+  assert.equal(recovered.allowed, true);
+  assert.equal(existsSync(admissionPath + '.lock'), false);
+  assert.equal(committed.revision, original.revision + 1);
+  assert.equal(cascadeState.writeCascadeRoute(race.routePath, original.revision, { mode: 'auto' }), null);
+  assert.equal(cascadeState.readCascadeRoute(race.routePath).mode, 'locked');
+  writeFileSync(race.routePath, '{"mode":"locked",');
+  assert.throws(() => cascadeState.readCascadeRoute(race.routePath));
+  assert.throws(() => cascadeState.writeCascadeRoute(race.routePath, committed.revision, { mode: 'auto' }));
+  assert.equal(readFileSync(race.routePath, 'utf8'), '{"mode":"locked",');
+  const invalid = runHookProcess(race, () => () => { throw new Error('unexpected network request'); }, 0);
+  assert.equal(invalid.terminationBehavior, 'terminate');
+  assert.match(invalid.injectSteps[0].systemMessage.systemMessage, /路由|cascade-route/);
+  console.log('PASS route: atomic revision, hot and live-owner lock kept, dead-owner and empty locks recovered, corrupt file blocks CLI');
+
+  const clock = { now };
+  const breaker = makeFixture('shared-breaker');
+  let failures = 0;
+  const fail = async () => {
+    failures++;
+    return response(502, { error: { message: 'upstream returned no content frame' } });
+  };
+  const ask = async (route = lockedRoute) => breaker.ask(fail, { now: () => clock.now }, route);
+  assert.equal((await ask()).failure.kind, 'upstream_empty_frame');
+  assert.equal(failures, 1);
+  assert.equal((await breaker.ask(modelResponse(studioNeon), { now: () => clock.now }, studioRoute)).ok, true);
+  assert.equal((await ask(toAuto)).ok, false);
+  assert.equal(failures, 1);
+  clock.now += 59_999;
+  assert.equal((await ask()).ok, false);
+  assert.equal(failures, 1);
+  clock.now += 1;
+  assert.equal((await ask()).ok, false);
+  assert.equal(failures, 2);
+  clock.now += 299_999;
+  assert.equal((await ask(toAuto)).ok, false);
+  assert.equal(failures, 2);
+  clock.now += 1;
+  assert.equal((await ask()).ok, false);
+  assert.equal(failures, 3);
+  clock.now += 899_999;
+  assert.equal((await ask()).ok, false);
+  assert.equal(failures, 3);
+  clock.now += 1;
+  assert.ok((await breaker.ask(modelResponse('gemini-web/gemini-4-neon'), { now: () => clock.now })).ok);
+  console.log('PASS shared Web cooldown: 60s, 5m, 15m across strict and auto with zero replay');
+
+  for (const [name, status, payload] of [
+    ['empty-frame', 502, { error: { message: 'upstream returned no content frame' } }],
+    ['cooldown', 429, { error: { type: 'rate_limit' } }],
+  ]) {
+    const fallbackFixture = makeFixture('auto-studio-' + name);
+    writeStudioQuota(fallbackFixture.root, now);
+    const requestedModels = [];
+    let modelLookups = 0;
+    const fallbackResult = await fallbackFixture.ask(async (url, init) => {
+      const pathname = new URL(String(url)).pathname;
+      if (pathname === '/v1/models') {
+        modelLookups++;
+        return response(200, {
+          data: [{ id: studioHelium }, { id: studioNeon }],
+        });
+      }
+      assert.equal(pathname, '/v1/chat/completions');
+      const { model } = JSON.parse(init.body);
+      requestedModels.push(model);
+      if (requestedModels.length > 2) assert.fail('attempted a second Studio candidate');
+      return response(status, payload);
+    }, { now: () => now }, toAuto);
+    assert.equal(fallbackResult.ok, false, name);
+    assert.deepEqual(requestedModels, ['gemini-web/gemini-4-neon', studioNeon], name);
+    assert.equal(modelLookups, 1, name);
+    assert.equal(fallbackResult.requestedProvider, 'studio', name);
+    assert.equal(fallbackResult.requestedModel, 'gemini-4-neon-search', name);
+  }
+
+  const afterTool = makeFixture('auto-after-tool');
+  const afterToolModels = [];
+  let afterToolLookups = 0;
+  const afterToolResult = await afterTool.ask(async (url, init) => {
+    const pathname = new URL(String(url)).pathname;
+    if (pathname === '/v1/models') {
+      afterToolLookups++;
+      assert.fail('Studio lookup must not run after a tool');
+    }
+    assert.equal(pathname, '/v1/chat/completions');
+    const { model } = JSON.parse(init.body);
+    afterToolModels.push(model);
+    if (afterToolModels.length === 1) {
+      return toolReply(model, [toolCall('list-once', 'list_dir', { path: '.' })]);
+    }
+    if (afterToolModels.length === 2) {
+      return response(502, { error: { message: 'upstream returned no content frame' } });
+    }
+    assert.fail('unexpected request after tool failure');
+  }, { now: () => now }, toAuto);
+  assert.equal(afterToolResult.ok, false);
+  assert.equal(afterToolResult.executedTools.length, 1);
+  assert.equal(afterToolLookups, 0);
+  assert.deepEqual(afterToolModels, ['gemini-web/gemini-4-neon', 'gemini-web/gemini-4-neon']);
+
+  for (const [name, status, message] of [
+    ['auth', 401, 'unauthenticated'],
+    ['security-challenge', 403, 'security challenge'],
+  ]) {
+    const accountFixture = makeFixture('account-' + name);
+    writeStudioQuota(accountFixture.root, now);
+    let accountCalls = 0;
+    let accountLookups = 0;
+    const blocked = await accountFixture.ask(async (url) => {
+      const pathname = new URL(String(url)).pathname;
+      if (pathname === '/v1/models') {
+        accountLookups++;
+        assert.fail('account failure must not select Studio');
+      }
+      accountCalls++;
+      return response(status, { error: { message } });
+    }, { now: () => now }, toAuto);
+    assert.equal(blocked.ok, false, name);
+    assert.equal(blocked.failure.kind, name === 'auth' ? 'auth' : 'security_challenge', name);
+    assert.equal(accountCalls, 1, name);
+    assert.equal(accountLookups, 0, name);
+    const accountState = JSON.parse(readFileSync(cascadeState.admissionPathFor(accountFixture.routePath), 'utf8'));
+    assert.equal(accountState.account.reason, name === 'auth' ? 'auth' : 'security_challenge', name);
+    assert.ok(accountState.account.until > now, name);
+    const studioBlocked = await accountFixture.ask(async () => {
+      assert.fail('manually locked Studio bypassed an account block');
+    }, { now: () => now }, studioRoute);
+    assert.equal(studioBlocked.ok, false, name);
+    assert.equal(studioBlocked.failure.scope, 'account', name);
+  }
+
+  const webOnlyCooldown = makeFixture('web-only-cooldown');
+  assert.equal((await webOnlyCooldown.ask(async () => response(502, {
+    error: { message: 'upstream returned no content frame' },
+  }), { now: () => now }, lockedRoute)).failure.kind, 'upstream_empty_frame');
+  const webOnlyState = JSON.parse(readFileSync(cascadeState.admissionPathFor(webOnlyCooldown.routePath), 'utf8'));
+  assert.equal(webOnlyState.providers.web.failures, 1);
+  assert.equal(webOnlyState.providers.studio.failures, 0);
+  assert.equal((await webOnlyCooldown.ask(
+    modelResponse(studioNeon),
+    { now: () => now },
+    studioRoute,
+  )).ok, true);
+
+  const changingFallback = makeFixture('auto-route-change-before-studio');
+  writeFileSync(changingFallback.routePath, JSON.stringify(toAuto));
+  writeStudioQuota(changingFallback.root, now);
+  const changingModels = [];
+  const changedFallback = await changingFallback.ask(async (url, init) => {
+    const pathname = new URL(String(url)).pathname;
+    if (pathname === '/v1/models') {
+      assert.ok(cascadeState.writeCascadeRoute(changingFallback.routePath, 0, { search: false }));
+      return response(200, { data: [{ id: studioNeon }, { id: studioHelium }] });
+    }
+    changingModels.push(JSON.parse(init.body).model);
+    return response(502, { error: { message: 'upstream returned no content frame' } });
+  }, { now: () => now, routePath: changingFallback.routePath }, toAuto);
+  assert.equal(changedFallback.ok, false);
+  assert.equal(changedFallback.routeChanged, true);
+  assert.equal(changedFallback.failure.kind, 'route_changed');
+  assert.deepEqual(changingModels, ['gemini-web/gemini-4-neon']);
+  console.log('PASS auto fallback: at most one Studio candidate, no fallback after tools, account isolation, route-change stop');
+
+  const hold = makeFixture('one-concurrent');
+  let letFinish;
+  let markSent;
+  const sent = new Promise(resolve => { markSent = resolve; });
+  const finishing = new Promise(resolve => { letFinish = resolve; });
+  const active = hold.ask(async () => {
+    markSent();
+    await finishing;
+    return reply('gemini-web/gemini-4-neon');
   });
-  const softRoot = join(testHome, 'tool-soft');
-  mkdirSync(softRoot, { recursive: true });
-  const softArgs = { path: 'soft.txt', content: 'one' };
-  const softBodies = [];
-  let softAttempt = 0;
-  const softResult = await runExternalCascadeLoop(
-    [{ role: 'user', content: 'write once' }],
-    {
-      gatewayUrl: 'https://example.invalid/v1/chat/completions',
-      timeoutMs: 180000,
-      timeoutRetries: 1,
-      maxToolRounds: 0,
-      enableLocalTools: true,
-      vision: { asked: false, seen: new Set() },
-      started: Date.now(),
-      cid: 'soft',
-      fetch: async (_url, init) => {
-        softBodies.push(JSON.parse(init.body));
-        softAttempt++;
-        return response(200, softAttempt < 4
-          ? toolCalls(`soft-${softAttempt}`, softArgs)
-          : { choices: [{ message: { content: 'done' }, finish_reason: 'stop' }] });
-      },
-    },
-    softRoot,
-    { mode: 'locked', provider: 'web', model: 'gemini-4-neon', search: true, probe: { status: 'idle', modelId: '', message: '', at: 0, until: 0 } },
-  );
-  assert.equal(softResult.ok, true);
-  assert.equal(softResult.executedTools.length, 1);
-  const softTools = softBodies.at(-1).messages.filter(message => message.role === 'tool');
-  assert.equal(softTools.length, 3);
-  for (const message of softTools.slice(-2)) {
-    assert.equal(message.content, '与本轮已执行写操作完全相同，已跳过重复执行，请检查当前结果或调整方案继续');
+  await sent;
+  assert.equal((await hold.ask(async () => assert.fail('concurrent fetch'), {}, studioRoute)).ok, false);
+  letFinish();
+  assert.equal((await active).ok, true);
+
+  const rates = makeFixture('rates');
+  for (let i = 0; i < 60; i++) {
+    const at = now + Math.floor(i / 6) * 60_001;
+    const studio = i % 2 === 1;
+    assert.equal((await rates.ask(modelResponse(studio ? studioNeon : 'gemini-web/gemini-4-neon'),
+      { now: () => at }, studio ? studioRoute : lockedRoute)).ok, true);
+    if (i === 5 || i === 59) {
+      assert.equal((await rates.ask(async () => assert.fail('budget fetch'), { now: () => at + 1 }, studioRoute)).ok, false);
+    }
   }
+  assert.equal((await rates.ask(async () => assert.fail('hour budget fetch'), { now: () => now + 61_000 * 10 })).ok, false);
+  console.log('PASS admission: one concurrent request, 6 RPM and 60 RPH');
 
-  const abortRoot = join(testHome, 'tool-abort');
-  mkdirSync(abortRoot, { recursive: true });
-  const abortArgs = { path: 'abort.txt', content: 'one' };
-  let abortAttempt = 0;
-  const abortResult = await runExternalCascadeLoop(
-    [{ role: 'user', content: 'write once' }],
-    {
-      gatewayUrl: 'https://example.invalid/v1/chat/completions',
-      timeoutMs: 180000,
-      timeoutRetries: 1,
-      maxToolRounds: 0,
-      enableLocalTools: true,
-      vision: { asked: false, seen: new Set() },
-      started: Date.now(),
-      cid: 'abort',
-      fetch: async () => {
-        abortAttempt++;
-        return response(200, toolCalls(`abort-${abortAttempt}`, abortArgs));
+  const studioCooldown = makeFixture('studio-cooldown');
+  assert.equal((await studioCooldown.ask(async () => response(429, { error: 'quota exhausted' }),
+    { now: () => now }, studioRoute)).ok, false);
+  assert.equal((await studioCooldown.ask(modelResponse('gemini-web/gemini-4-neon'), { now: () => now })).ok, true);
+  assert.equal((await studioCooldown.ask(async () => assert.fail('Studio cooldown lost'),
+    { now: () => now }, studioRoute)).ok, false);
+  for (const [name, reason] of [['web', 'upstream_empty_frame'], ['account', 'auth']]) {
+    const legacyFile = cascadeState.admissionPathFor(makeFixture('legacy-scope-' + name).routePath);
+    writeFileSync(legacyFile, JSON.stringify({
+      version: 1, failures: 1, until: now + 60000, reason, lease: null, requests: [],
+    }));
+    assert.equal(cascadeState.admitWeb(legacyFile, now, { provider: 'studio' }).allowed, name === 'web');
+  }
+  console.log('PASS provider isolation and version 1 admission-state migration');
+
+  const legacy = makeFixture('legacy-cooldown');
+  writeFileSync(join(legacy.stateDir, 'cascade-web.until'), String(now + 60000));
+  assert.equal((await legacy.ask(async () => assert.fail('active legacy cooldown bypassed'), { now: () => now })).ok, false);
+  assert.equal((await probeLockedRoute({
+    configRoot: legacy.configRoot, routePath: legacy.routePath, expectedRevision: 0,
+    now: () => now, home: legacy.root, fetchImpl: async () => assert.fail('legacy probe bypassed cooldown'),
+  })).status, 'cooldown');
+
+  for (const [name, status, error] of [
+    ['rph', 429, 'ip_slot_full: rph limit reached'],
+    ['quota', 429, 'quota exhausted'],
+    ['auth', 401, 'unauthenticated'],
+    ['challenge', 403, 'security challenge'],
+    ['eof', 502, 'StreamGenerate: EOF'],
+  ]) {
+    const fixture = makeFixture(name);
+    let calls = 0;
+    assert.equal((await fixture.ask(async () => {
+      calls++;
+      return response(status, { error: { message: error } });
+    }, { timeoutRetries: 5 }, toAuto)).ok, false, name);
+    assert.equal(calls, 1, name);
+    assert.equal((await fixture.ask(async () => assert.fail('protection bypass'))).ok, false, name);
+    if (name === 'auth' || name === 'challenge') {
+      assert.equal((await fixture.ask(async () => assert.fail('shared account protection bypass'), {}, studioRoute)).failure.scope, 'account');
+    }
+  }
+  console.log('PASS rejection: RPH, quota, auth, challenge and EOF hold the shared gate');
+
+  const probeFixture = makeFixture('probe');
+  const probeOptions = {
+    configRoot: probeFixture.configRoot, routePath: probeFixture.routePath, expectedRevision: 0,
+    now: () => now, home: probeFixture.root,
+  };
+  assert.equal((await probeLockedRoute({ ...probeOptions, expectedRevision: 100, fetchImpl: async () => assert.fail('stale probe fetch') })).status, 'error');
+  let startedProbe;
+  const startedProbePromise = new Promise(resolve => { startedProbe = resolve; });
+  mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    const pending = probeLockedRoute({
+      ...probeOptions,
+      fetchImpl: async (_url, init) => {
+        assert.equal(init.method, 'POST');
+        assert.equal(JSON.parse(init.body).tools, undefined);
+        startedProbe();
+        return new Promise((_, reject) => init.signal.addEventListener('abort', () => reject(init.signal.reason), { once: true }));
       },
-    },
-    abortRoot,
-    { mode: 'locked', provider: 'web', model: 'gemini-4-neon', search: true, probe: { status: 'idle', modelId: '', message: '', at: 0, until: 0 } },
-  );
-  assert.equal(abortResult.ok, false);
-  assert.equal(abortResult.error, 'repeated action');
-  assert.equal(abortAttempt, 4);
-  console.log('PASS repeated action: read-only allowed, two soft skips, third consecutive write aborts');
+    });
+    await Promise.race([startedProbePromise, pending.then(() => assert.fail('probe stopped before mock fetch'))]);
+    let finished = false;
+    pending.then(() => { finished = true; });
+    mock.timers.tick(29_999);
+    await Promise.resolve();
+    assert.equal(finished, false);
+    mock.timers.tick(1);
+    assert.equal((await pending).status, 'unknown');
+  } finally {
+    mock.timers.reset();
+  }
+  const blockedProbe = await probeLockedRoute({ ...probeOptions, fetchImpl: async () => assert.fail('cooldown probe fetch') });
+  assert.equal(blockedProbe.status, 'cooldown');
+  console.log('PASS manual probe: revision, no tools, 30-second abort marked unknown and cooldown respected');
 
-  const configPaths = [
-    new URL('../config/web_cascade_config.example.json', import.meta.url),
+  const dockRoot = join(testHome, 'dock');
+  let probes = 0;
+  let finishProbe;
+  let probeStarted;
+  const pendingDockProbe = new Promise(resolve => { probeStarted = resolve; });
+  const dock = loadDockRuntime(dockRoot, async () => assert.fail('dock attempted direct request'), clock, async opts => {
+    probes++;
+    assert.equal(cascadeState.readCascadeRoute(opts.routePath).revision, opts.expectedRevision);
+    probeStarted();
+    return new Promise(resolve => { finishProbe = resolve; });
+  });
+  const tick = () => {};
+  const chosen = await dock.selectModel('studio', 'gemini-4-neon', tick, 0);
+  assert.equal(chosen.ok, true);
+  const toggled = await dock.toggleSearch(tick, chosen.route.revision);
+  assert.equal(toggled.ok, true);
+  assert.equal(probes, 0);
+  const firstProbe = dock.forceProbe(tick, toggled.route.revision);
+  await pendingDockProbe;
+  assert.equal((await dock.forceProbe(tick)).ok, false);
+  const intervening = await dock.selectModel('web', 'gemini-4-hydrogen', tick);
+  assert.equal(intervening.ok, true);
+  finishProbe({ status: 'ok', until: 0, message: 'mock success' });
+  assert.equal((await firstProbe).ok, false);
+  const dockRoute = await dock.readRoute();
+  assert.equal(dockRoute.model, 'gemini-4-hydrogen');
+  assert.equal(dockRoute.probe.status, 'idle');
+  assert.equal(probes, 1);
+  const dockSource = readFileSync(new URL('../patches/dock-source.js', import.meta.url), 'utf8');
+  assert.doesNotMatch(dockSource, /\?\?\?|\uFFFD/);
+  writeStudioQuota(dockRoot, now);
+  assert.ok(cascadeState.writeCascadeRoute(join(dockRoot, '.gemini', 'config', 'scripts', 'cascade-route.json'), dockRoute.revision, {
+    probe: {
+      status: 'unknown',
+      modelId: 'ai-studio/gemini-4-hydrogen',
+      message: '',
+      at: now,
+      until: 0,
+    },
+  }, now));
+  const dockSnapshot = await dock.snapshot('dock-unknown');
+  const unknownStudio = dockSnapshot.studio.models.find(model => model.id === 'gemini-4-hydrogen');
+  assert.ok(unknownStudio);
+  assert.equal(unknownStudio.state, '结果未知');
+  const markup = readFileSync(new URL('../patches/dock-markup.js', import.meta.url), 'utf8');
+  const ui = readFileSync(new URL('../patches/dock-ui.js', import.meta.url), 'utf8');
+  assert.doesNotMatch(markup + ui, /reset-proxy|cascadeResetProxy/);
+  console.log('PASS dock: local-only selections, explicit probe, concurrent probe blocked, stale result discarded');
+
+  for (const [name, model, expected, headers] of [
+    ['qualified', 'gemini-web/gemini-4-neon', 'verified'],
+    ['bare', 'gemini-4-neon', 'verified', { 'x-magpie-provider': 'gemini-web' }],
+    ['wrong', 'gemini-web/gemini-4-hydrogen', 'mismatch'],
+    ['wrong-provider', 'ai-studio/gemini-4-neon', 'mismatch'],
+    ['missing', undefined, 'unknown'],
+  ]) {
+    const f = makeFixture('identity-' + name);
+    const observed = await f.ask(modelResponse(model, headers));
+    assert.equal(observed.verificationStatus, expected, name);
+    assert.equal(observed.requestedProvider, 'web', name);
+    assert.equal(observed.ok, expected === 'verified', name);
+    if (expected === 'unknown') assert.ok(!observed.reportedModel, name);
+  }
+  const twinReport = modelResponse('gemini-web/gemini-4-neon-thinking');
+  assert.equal((await makeFixture('unregistered-twin').ask(twinReport)).verificationStatus, 'mismatch');
+  assert.equal((await makeFixture('registered-twin').ask(twinReport, {
+    thinkingTwins: { 'gemini-web/gemini-4-neon': 'gemini-web/gemini-4-neon-thinking' },
+  })).verificationStatus, 'verified');
+  assert.equal((await makeFixture('cross-provider-alias').ask(twinReport, {
+    thinkingTwins: { 'ai-studio/gemini-4-neon': 'ai-studio/gemini-4-neon-thinking' },
+  })).verificationStatus, 'mismatch');
+  const conflict = makeFixture('conflicting-identity');
+  const contradictory = await conflict.ask(modelResponse('gemini-web/gemini-4-hydrogen', {
+    'x-magpie-model': 'gemini-web/gemini-4-neon',
+  }));
+  assert.equal(contradictory.verificationStatus, 'mismatch');
+  const missing = makeFixture('unknown-no-tool');
+  const missingIdentity = await missing.ask(async () => toolReply(undefined, [toolCall('bad', 'write_file', { path: 'bad.txt', content: 'bad' })]));
+  assert.equal(missingIdentity.ok, false);
+  assert.equal(existsSync(join(missing.root, 'bad.txt')), false);
+  console.log('PASS model evidence: qualified/bare match, wrong provider/model, missing identity blocks tools');
+
+  const refused = makeFixture('refused-tool');
+  const refusedTool = await refused.ask(async () => response(200, {
+    model: 'gemini-web/gemini-4-neon',
+    choices: [{
+      finish_reason: 'content_filter',
+      message: { refusal: 'blocked', tool_calls: [toolCall('blocked', 'write_file', { path: 'refused.txt', content: 'bad' })] },
+    }],
+  }));
+  assert.equal(refusedTool.ok, false);
+  assert.equal(existsSync(join(refused.root, 'refused.txt')), false);
+
+  const changedRoute = makeFixture('changed-during-request');
+  const afterChange = await changedRoute.ask(async () => {
+    assert.ok(cascadeState.writeCascadeRoute(changedRoute.routePath, 0, { model: 'gemini-4-hydrogen' }));
+    return toolReply('gemini-web/gemini-4-neon', [toolCall('old-model-write', 'write_file', { path: 'stale.txt', content: 'bad' })]);
+  }, { routePath: changedRoute.routePath });
+  assert.equal(afterChange.ok, false);
+  assert.equal(existsSync(join(changedRoute.root, 'stale.txt')), false);
+
+  const mutation = makeFixture('mutation');
+  const mutationResult = runHookProcess(mutation, cliMockGateway, 2);
+  assert.equal(mutationResult.terminationBehavior, 'terminate');
+  assert.equal(readFileSync(join(mutation.root, 'out.txt'), 'utf8'), 'once');
+  assert.match(mutationResult.injectSteps[0].systemMessage.systemMessage, /out\.txt/);
+  const mutationState = JSON.parse(readFileSync(cascadeState.admissionPathFor(mutation.routePath), 'utf8'));
+  assert.equal(mutationState.providers.web.failures, 1);
+  assert.equal(mutationState.requests.length, 2);
+  console.log('PASS side effects: CLI terminates after write then failure and reports attempted effect');
+
+  const duplicate = makeFixture('duplicate-write');
+  let duplicateRequests = 0;
+  const duplicateResult = await duplicate.ask(async (_url, init) => {
+    const { model, messages } = JSON.parse(init.body);
+    duplicateRequests++;
+    if (duplicateRequests === 2) {
+      writeFileSync(join(duplicate.root, 'out.txt'), 'external change');
+    } else if (duplicateRequests === 3) {
+      assert.match(messages.at(-1).content, /重复/);
+      return reply(model);
+    }
+    return toolReply(model, [
+      toolCall('duplicate-' + duplicateRequests, 'write_file', { path: 'out.txt', content: 'first result' }),
+    ]);
+  });
+  assert.equal(duplicateResult.ok, true);
+  assert.equal(duplicateRequests, 3);
+  assert.equal(readFileSync(join(duplicate.root, 'out.txt'), 'utf8'), 'external change');
+
+  const budget = makeFixture('budget');
+  writeFileSync(join(budget.root, 'long.txt'), 'x'.repeat(8000));
+  const bodies = [];
+  const budgetResult = await budget.ask(async (_url, init) => {
+    const body = JSON.parse(init.body);
+    bodies.push(body);
+    if (bodies.length === 3) {
+      assert.equal(body.tools, undefined);
+      return reply(body.model);
+    }
+    assert.ok(body.tools.length > 0);
+    const calls = Array.from({ length: 4 }, (_, i) => toolCall(bodies.length + '-' + i, 'read_file', { path: 'long.txt' }));
+    return toolReply(body.model, calls);
+  });
+  assert.equal(budgetResult.ok, true);
+  assert.equal(budgetResult.executedTools.length, 8);
+  assert.equal(bodies.length, 3);
+  const toolOutput = bodies.flatMap(body => body.messages).filter(message => message.role === 'tool');
+  assert.ok(toolOutput.length >= 8);
+  assert.ok(toolOutput.every(message => message.content.length <= 3000));
+  assert.ok(bodies.at(-1).messages.filter(message => message.role === 'tool').reduce((n, message) => n + message.content.length, 0) <= 12000);
+
+  const payload = makeFixture('payload');
+  const newest = '最新请求' + '新'.repeat(18_000);
+  const messages = Array.from({ length: 30 }, () => ({ role: 'user', content: '旧'.repeat(3000) }));
+  messages.push({ role: 'user', content: newest });
+  assert.equal((await payload.ask(async (_url, init) => {
+    assert.ok(Buffer.byteLength(init.body) <= 98304);
+    const body = JSON.parse(init.body);
+    assert.equal(body.messages.at(-1).content, newest);
+    assert.ok(body.messages.length <= 25);
+    return reply(body.model);
+  }, { enableLocalTools: false }, lockedRoute, messages)).ok, true);
+  const oversize = await payload.ask(async () => assert.fail('oversize new input sent'), {}, lockedRoute, [{ role: 'user', content: '超'.repeat(40_000) }]);
+  assert.equal(oversize.ok, false);
+
+  const expired = makeFixture('deadline');
+  assert.equal((await expired.ask(async () => assert.fail('expired request sent'), {
+    started: now - 540000, now: () => now, turnDeadlineMs: 540000,
+  })).ok, false);
+  for (const [name, offset, complexTurn, cap] of [
+    ['plain', 0, false, 120000],
+    ['complex', 0, true, 180000],
+    ['reserve', 480000, true, 15000],
+  ]) {
+    const fixture = makeFixture('timeout-budget-' + name);
+    let markStarted;
+    const requestStarted = new Promise(resolve => { markStarted = resolve; });
+    mock.timers.enable({ apis: ['setTimeout'] });
+    try {
+      const pending = fixture.ask(async (_url, init) => {
+        markStarted();
+        return new Promise((_, reject) => init.signal.addEventListener('abort', () => reject(init.signal.reason), { once: true }));
+      }, { started: now - offset, now: () => now, complexTurn });
+      await Promise.race([requestStarted, pending.then(() => assert.fail('request did not start'))]);
+      let finished = false;
+      pending.then(() => { finished = true; });
+      mock.timers.tick(cap - 1);
+      await Promise.resolve();
+      assert.equal(finished, false);
+      mock.timers.tick(1);
+      assert.equal((await pending).failure.kind, 'timeout');
+    } finally {
+      mock.timers.reset();
+    }
+  }
+  console.log('PASS budgets: 8 tools, one tool-free summary, 3K/12K output, 96 KiB body, latest input and expired turn');
+
+  assert.match(buildPromptCacheKey('conv-123', 'gemini-web/gemini-4-neon'), /^ag-cascade-[a-f0-9]{24}$/);
+  assert.notEqual(buildPromptCacheKey('conv-123', 'gemini-web/gemini-4-neon'), buildPromptCacheKey('conv-456', 'gemini-web/gemini-4-neon'));
+  assert.equal(buildPromptCacheKey('conv-123', 'ai-studio/gemini-4-neon-search'), '');
+
+  // Session cache: tool history preservation, image stripping, invalidation, TTL, hysteresis trim
+  const sessDir = join(testHome, 'web-sessions');
+  const sessCfg = { webMultiTurn: true, cid: 'sess-1', webSessionDir: sessDir, webSessionTtlMs: 90 * 60 * 1000, maxHistoryMessages: 64, maxHistoryChars: 96000 };
+  const sysMsg = 'SYSTEM-PREFIX-FIXED';
+  const toolHistory = [
+    { role: 'system', content: sysMsg },
+    { role: 'user', content: [{ type: 'text', text: 'check this' }, { type: 'image_url', image_url: { url: 'data:image/png;base64,AAAA' } }] },
+    { role: 'assistant', content: '', tool_calls: [{ id: 'tc1', type: 'function', function: { name: 'list_dir', arguments: '{}' } }] },
+    { role: 'tool', tool_call_id: 'tc1', name: 'list_dir', content: '[FILE] a.txt' },
+    { role: 'assistant', content: 'found a.txt' },
   ];
-  for (const path of configPaths) {
-    const config = JSON.parse(readFileSync(path, 'utf8'));
-    assert.equal(config.timeoutMs, 180000);
-    assert.equal(config.timeoutRetries, 1);
-    assert.equal(config.maxToolRounds, 0);
-    assert.equal(config.webMaxToolOutputChars, 6000);
+  assert.equal(saveWebSessionMessages(sessCfg, 'gemini-web/gemini-4-neon', toolHistory, 'check this', 'found a.txt', now), true);
+  const rawCache = readFileSync(webSessionCachePath('sess-1', sessDir), 'utf8');
+  assert.doesNotMatch(rawCache, /data:image\/png;base64/);
+  assert.match(rawCache, /不包含原图/);
+
+  const hit = loadWebSessionMessages(
+    sessCfg,
+    [{ role: 'user', content: 'check this' }, { role: 'assistant', content: 'found a.txt' }],
+    'next question',
+    sysMsg,
+    now + 5000,
+  );
+  assert.ok(hit && hit.restored);
+  assert.equal(hit.messages.some(m => m.role === 'tool' && m.tool_call_id === 'tc1'), true);
+  assert.equal(hit.messages.at(-1).content, 'next question');
+
+  assert.equal(loadWebSessionMessages(sessCfg, [{ role: 'user', content: 'check this' }, { role: 'assistant', content: 'DIFFERENT REPLY' }], 'next', sysMsg, now + 5000), null);
+  assert.equal(loadWebSessionMessages(sessCfg, [{ role: 'user', content: 'check this' }, { role: 'assistant', content: 'found a.txt' }], 'next', 'CHANGED-SYSTEM', now + 5000), null);
+  assert.equal(loadWebSessionMessages(sessCfg, [{ role: 'user', content: 'check this' }, { role: 'assistant', content: 'found a.txt' }], 'next', sysMsg, now + 91 * 60 * 1000), null);
+
+  assert.equal(saveWebSessionMessages(sessCfg, 'ai-studio/gemini-4-neon-search', toolHistory, 'check this', 'found a.txt', now), false);
+  assert.equal(loadWebSessionMessages(sessCfg, [{ role: 'user', content: 'check this' }, { role: 'assistant', content: 'found a.txt' }], 'next', sysMsg, now + 5000), null);
+
+  // Hysteresis trim keeps prefix intact until threshold, then trims on user boundary
+  const big = [{ role: 'system', content: 'sys' }];
+  for (let i = 0; i < 6; i++) {
+    big.push({ role: 'user', content: 'u' + i });
+    big.push({ role: 'assistant', content: '', tool_calls: [{ id: 'c' + i, type: 'function', function: { name: 'list_dir', arguments: '{}' } }] });
+    big.push({ role: 'tool', tool_call_id: 'c' + i, name: 'list_dir', content: 'ok' });
+    big.push({ role: 'assistant', content: 'a' + i });
   }
+  assert.equal(trimHistoryWithHysteresis(big, 30, 96000).length, big.length);
+  const trimmed = trimHistoryWithHysteresis(big, 12, 96000);
+  assert.equal(trimmed[0].role, 'system');
+  assert.equal(trimmed[1].role, 'user');
+  assert.ok(trimmed.length < big.length);
+  assert.equal(sanitizeMessagesForSessionCache([{ role: 'user', content: [{ type: 'text', text: 'hi' }, { type: 'image_url', image_url: { url: 'data:image/jpeg;base64,XYZ' } }] }])[0].content.includes('base64'), false);
+  clearWebSessionMessages(sessCfg);
+  console.log('PASS preserved dormant session helpers: cache key, tool history, image stripping, TTL and trimming');
 
-  const providerRoot = join(testHome, 'provider-output');
-  mkdirSync(providerRoot, { recursive: true });
-  const noisyLog = `\x1b[31mred\x1b[0m\x00${'x'.repeat(6100)}`;
-  writeFileSync(join(providerRoot, 'noisy.log'), noisyLog, 'utf8');
-  const providerBodies = [];
-  let providerAttempt = 0;
-  const providerResult = await runExternalCascadeLoop(
-    [{ role: 'user', content: 'read noisy log' }],
-    {
-      gatewayUrl: 'https://example.invalid/v1/chat/completions',
-      timeoutMs: 180000,
-      timeoutRetries: 1,
-      maxToolRounds: 0,
-      webMaxToolOutputChars: 6000,
-      enableLocalTools: true,
-      vision: { asked: false, seen: new Set() },
-      started: Date.now(),
-      cid: 'provider-output',
-      fetch: async (_url, init) => {
-        providerBodies.push(JSON.parse(init.body));
-        providerAttempt++;
-        return response(200, providerAttempt === 1
-          ? {
-              choices: [{
-                message: {
-                  content: '',
-                  tool_calls: [{ id: 'read-log', type: 'function', function: { name: 'read_file', arguments: JSON.stringify({ path: 'noisy.log' }) } }],
-                },
-                finish_reason: 'tool_calls',
-              }],
-            }
-          : { choices: [{ message: { content: 'done' }, finish_reason: 'stop' }] });
-      },
-    },
-    providerRoot,
-    { mode: 'locked', provider: 'web', model: 'gemini-4-neon', search: true, probe: { status: 'idle', modelId: '', message: '', at: 0, until: 0 } },
-  );
-  assert.equal(providerResult.ok, true);
-  const providerToolMessage = providerBodies.at(-1).messages.find(message => message.role === 'tool');
-  assert.equal(
-    providerToolMessage.content,
-    sanitizeToolOutputForProvider(`1: ${noisyLog}`, 'web', 6000),
-  );
-  assert.doesNotMatch(providerToolMessage.content, /\x1B\[[0-9;]*[A-Za-z]|[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/);
-  assert.match(providerToolMessage.content, /已为 Gemini Web 通道截断剩余 \d+ 字符/);
-  console.log('PASS loop tool output: Web tool results are sanitized before the next gateway request');
-
-  const timeoutCalls = [];
-  let timeoutAttempt = 0;
-  const timeoutResult = await runExternalCascadeLoop(
-    [{ role: 'user', content: 'hi' }],
-    {
-      gatewayUrl: 'https://example.invalid/v1/chat/completions',
-      timeoutMs: 180000,
-      timeoutRetries: 1,
-      maxToolRounds: 0,
-      enableLocalTools: false,
-      vision: { asked: false, seen: new Set() },
-      started: Date.now(),
-      cid: 'test',
-      fetch: async (_url, init) => {
-        timeoutCalls.push(JSON.parse(init.body).model);
-        timeoutAttempt++;
-        if (timeoutAttempt === 1) throw new DOMException('aborted', 'AbortError');
-        return responseHeaders();
-      },
-    },
-    testHome,
-    { mode: 'locked', provider: 'web', model: 'gemini-4-neon', search: true, probe: { status: 'idle', modelId: '', message: '', at: 0, until: 0 } },
-  );
-  assert.equal(timeoutResult.ok, true);
-  assert.deepEqual(timeoutCalls, ['gemini-web/gemini-4-neon', 'gemini-web/gemini-4-neon']);
-
-  let rphAttempts = 0;
-  const rphRetryResult = await runExternalCascadeLoop(
-    [{ role: 'user', content: 'hi' }],
-    {
-      gatewayUrl: 'https://example.invalid/v1/chat/completions',
-      timeoutMs: 180000,
-      timeoutRetries: 1,
-      maxToolRounds: 0,
-      enableLocalTools: false,
-      vision: { asked: false, seen: new Set() },
-      started: Date.now(),
-      cid: 'test',
-      fetch: async () => {
-        rphAttempts++;
-        return response(429, { error: { code: 'ip_slot_full', message: 'rph limit reached' } });
-      },
-    },
-    testHome,
-    { mode: 'locked', provider: 'web', model: 'gemini-4-neon', search: true, probe: { status: 'idle', modelId: '', message: '', at: 0, until: 0 } },
-  );
-  assert.equal(rphRetryResult.ok, false);
-  assert.equal(rphRetryResult.failure.kind, 'rph');
-  assert.equal(rphAttempts, 1);
-  assert.equal(isRetryableGatewayFailure({ status: 429, error: 'rph limit reached' }), false);
-  assert.equal(isRetryableGatewayFailure({ status: 0, error: 'timeout' }), true);
-
-  let emptyFrameAttempts = 0;
-  const emptyFrameResult = await runExternalCascadeLoop(
-    [{ role: 'user', content: 'hi' }],
-    {
-      gatewayUrl: 'https://example.invalid/v1/chat/completions',
-      timeoutMs: 180000,
-      timeoutRetries: 1,
-      maxToolRounds: 0,
-      enableLocalTools: false,
-      vision: { asked: false, seen: new Set() },
-      started: Date.now(),
-      cid: 'empty-frame',
-      fetch: async () => {
-        emptyFrameAttempts++;
-        return response(502, { error: { message: 'upstream returned no content frame (raw 213 bytes)' } });
-      },
-    },
-    testHome,
-    { mode: 'locked', provider: 'web', model: 'gemini-4-neon', search: true, probe: { status: 'idle', modelId: '', message: '', at: 0, until: 0 } },
-  );
-  assert.equal(emptyFrameResult.ok, false);
-  assert.equal(emptyFrameResult.failure.kind, 'upstream_empty_frame');
-  assert.equal(emptyFrameResult.failure.retryable, false);
-  assert.equal(emptyFrameAttempts, 1);
-  assert.match(emptyFrameResult.error, /已中止且未自动重试以防触发代理熔断/);
-  console.log('PASS empty frame: Hook sent exactly one request and returned a clear non-retry explanation');
-
-  let quotaAttempts = 0;
-  const quotaRetryResult = await runExternalCascadeLoop(
-    [{ role: 'user', content: 'hi' }],
-    {
-      gatewayUrl: 'https://example.invalid/v1/chat/completions',
-      timeoutMs: 180000,
-      timeoutRetries: 1,
-      maxToolRounds: 0,
-      enableLocalTools: false,
-      vision: { asked: false, seen: new Set() },
-      started: Date.now(),
-      cid: 'test',
-      fetch: async () => {
-        quotaAttempts++;
-        return response(429, { error: { code: 'usage_limit', message: 'quota exhausted' } });
-      },
-    },
-    testHome,
-    { mode: 'locked', provider: 'web', model: 'gemini-4-neon', search: true, probe: { status: 'idle', modelId: '', message: '', at: 0, until: 0 } },
-  );
-  assert.equal(quotaRetryResult.failure.kind, 'quota');
-  assert.equal(quotaAttempts, 1);
-
-  let cooldownRequests = 0;
-  const activeCooldown = await runExternalCascadeLoop(
-    [{ role: 'user', content: 'hi' }],
-    {
-      gatewayUrl: 'https://example.invalid/v1/chat/completions',
-      timeoutMs: 180000,
-      timeoutRetries: 1,
-      maxToolRounds: 0,
-      enableLocalTools: false,
-      vision: { asked: false, seen: new Set() },
-      started: Date.now(),
-      cid: 'cooldown',
-      fetch: async () => {
-        cooldownRequests++;
-        return responseHeaders();
-      },
-    },
-    testHome,
-    {
-      mode: 'locked',
-      provider: 'web',
-      model: 'gemini-4-neon',
-      search: true,
-      probe: {
-        status: 'cooldown',
-        modelId: 'gemini-web/gemini-4-neon',
-        message: '账号或模型配额受限（未返回精确恢复时间）',
-        at: now,
-        until: Date.now() + 60000,
-      },
-    },
-  );
-  assert.equal(activeCooldown.ok, false);
-  assert.equal(activeCooldown.preflightCooldown, true);
-  assert.equal(cooldownRequests, 0);
-  console.log('PASS 180s timeout retry: one timeout retried on same model; RPH and quota never retried');
-
-  const markups = readFileSync(new URL('../patches/dock-markup.js', import.meta.url), 'utf8');
-  const helperSource = `${markups.split('    const wcTitle')[0]}\nreturn { wcProbeStatusLabel, wcModelStateLabel, wcProxyStatusHtml, wcProxyRemainingSec };`;
-  const escHtml = (value) => String(value ?? '').replace(/[&<>"']/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[char]));
-  const { wcProbeStatusLabel, wcModelStateLabel, wcProxyStatusHtml, wcProxyRemainingSec } = new Function('escHtml', helperSource)(escHtml);
-  const noCountdownProbe = { status: 'cooldown', until: 0, message: '本机 RPH 上限已满（等滚动小时释放）' };
-  assert.equal(wcProbeStatusLabel(noCountdownProbe), '本机 RPH 上限已满（等滚动小时释放）');
-  assert.equal(wcModelStateLabel({ state: '冷却中', until: 0, probeMsg: noCountdownProbe.message }), noCountdownProbe.message);
-  assert.doesNotMatch(wcProbeStatusLabel(noCountdownProbe), /2m|冷却\s*·/);
-  assert.equal(wcProxyStatusHtml({ inCooldown: false, failCount: 0, threshold: 5 }, now), '');
-  const coolingMarkup = wcProxyStatusHtml({
-    inCooldown: true,
-    failCount: 5,
-    threshold: 5,
-    cooldownUntil: now + 48_000,
-    lastError: 'upstream returned no content frame',
-  }, now);
-  assert.match(coolingMarkup, /代理熔断/);
-  assert.match(coolingMarkup, /data-wc-proxy-countdown>剩 48s/);
-  assert.match(coolingMarkup, /\d{2}:\d{2}/);
-  assert.match(coolingMarkup, /data-wc-act="reset-proxy"/);
-  assert.match(coolingMarkup, />重置代理<\/button>/);
-  assert.equal(wcProxyRemainingSec({ cooldownUntil: now + 48_000 }, now + 1000), 47);
-  assert.equal(wcProxyRemainingSec({ cooldownUntil: now }, now), 0);
-  const residualMarkup = wcProxyStatusHtml({ inCooldown: false, failCount: 2, threshold: 5 }, now);
-  assert.match(residualMarkup, /代理失败分 2\/5/);
-  assert.match(residualMarkup, /data-wc-act="reset-proxy"/);
-  assert.equal(wcProxyStatusHtml(null, now), '');
-
-  let concurrentFetches = 0;
-  let releaseFetch;
-  const gate = new Promise(resolve => { releaseFetch = resolve; });
-  const concurrentClock = { now: now };
-  const concurrentRuntime = loadDockRuntime(join(testHome, 'concurrent'), async () => {
-    concurrentFetches++;
-    await gate;
-    return responseHeaders();
-  }, concurrentClock);
-  const route = { mode: 'locked', provider: 'web', model: 'gemini-4-neon', search: true, probe: { status: 'idle', modelId: '', message: '', at: 0, until: 0 } };
-  const firstProbe = concurrentRuntime.probeModel(route, () => {}, false);
-  const secondProbe = concurrentRuntime.probeModel(route, () => {}, false);
-  assert.equal(firstProbe, secondProbe);
-  releaseFetch();
-  const [firstResult, secondResult] = await Promise.all([firstProbe, secondProbe]);
-  assert.equal(concurrentFetches, 1);
-  assert.equal(firstResult.status, 'ok');
-  assert.equal(secondResult.status, 'ok');
-
-  let recentFetches = 0;
-  const recentClock = { now: now };
-  const recentRuntime = loadDockRuntime(join(testHome, 'recent'), async () => {
-    recentFetches++;
-    return responseHeaders();
-  }, recentClock);
-  await recentRuntime.probeModel(route, () => {}, false);
-  recentClock.now += 5000;
-  const reused = await recentRuntime.probeModel(route, () => {}, false);
-  assert.equal(reused.status, 'ok');
-  assert.equal(recentFetches, 1);
-  await recentRuntime.probeModel(route, () => {}, true);
-  assert.equal(recentFetches, 2);
-  recentClock.now += 10001;
-  await recentRuntime.probeModel(route, () => {}, false);
-  assert.equal(recentFetches, 3);
-
-  const rphRuntime = loadDockRuntime(join(testHome, 'rph'), async () => response(429, {
-    error: { code: 'ip_slot_full', type: 'rate_limit', message: 'rph limit reached' },
-  }), { now });
-  const rphProbe = await rphRuntime.probeModel(route, () => {}, false);
-  assert.equal(rphProbe.status, 'cooldown');
-  assert.equal(rphProbe.until, 0);
-  assert.equal(rphProbe.message, '本机 Gemini Web 后端单 IP 每小时请求上限已满（账号仍有余量），需等待过去 1 小时内的请求逐步释放，未切换模型');
-  const storedRoute = JSON.parse(readFileSync(join(testHome, 'rph', '.gemini', 'config', 'scripts', 'cascade-route.json'), 'utf8'));
-  assert.equal(storedRoute.probe.until, 0);
-  assert.equal(storedRoute.probe.message, rphProbe.message);
-
-  const proxyDockRoot = join(testHome, 'proxy-dock');
-  const proxyClock = { now };
-  let proxyDockFailures = 5;
-  let proxyResetPosts = 0;
-  const proxyDockFetch = async (url, init = {}) => {
-    const target = String(url);
-    if (target.endsWith('/admin/api/config')) return response(200, { config: { proxy_cooldown_min: 1 } });
-    if (target.endsWith('/admin/api/proxies/1/reset') && init.method === 'POST') {
-      proxyResetPosts++;
-      proxyDockFailures = 0;
-      return response(200, { ok: true });
-    }
-    if (target.endsWith('/admin/api/proxies')) {
-      return response(200, {
-        items: [{
-          id: 1,
-          enabled: true,
-          fail_count: proxyDockFailures,
-          last_used: Math.floor((proxyClock.now - 12_000) / 1000),
-          last_error: proxyDockFailures ? 'upstream returned no content frame' : '',
-        }],
-      });
-    }
-    if (target.endsWith('/v1/models')) return response(200, { data: [] });
-    throw new Error('unexpected dock fixture URL');
-  };
-  const proxyDockRuntime = loadDockRuntime(proxyDockRoot, proxyDockFetch, proxyClock);
-  writeAdminFixture(proxyDockRoot);
-  const dockProxyStatus = await proxyDockRuntime.proxyStatus();
-  assert.equal(dockProxyStatus.available, true);
-  assert.equal(dockProxyStatus.inCooldown, true);
-  assert.equal(dockProxyStatus.remainingSec, 48);
-  const dockSnapshot = await proxyDockRuntime.snapshot('');
-  assert.equal(dockSnapshot.proxyStatus.failCount, 5);
-  proxyDockFailures = 3;
-  const residualProxyStatus = await proxyDockRuntime.proxyStatus();
-  assert.equal(residualProxyStatus.inCooldown, false);
-  assert.equal(residualProxyStatus.failCount, 3);
-  proxyDockFailures = 5;
-  const resetResult = await proxyDockRuntime.resetProxy();
-  assert.equal(resetResult.ok, true);
-  assert.equal(resetResult.proxyStatus.failCount, 0);
-  assert.equal(resetResult.proxyStatus.inCooldown, false);
-  assert.equal(proxyResetPosts, 1);
-  assert.equal(wcProxyStatusHtml(resetResult.proxyStatus, proxyClock.now), '');
-
-  const dockUi = readFileSync(new URL('../patches/dock-ui.js', import.meta.url), 'utf8');
-  const bindStart = dockUi.indexOf('    const bindCascadeDockActions=root=>{');
-  const bindEnd = dockUi.indexOf('\n    };\n', bindStart);
-  assert.ok(bindStart >= 0 && bindEnd > bindStart);
-  const bindBlock = dockUi.slice(bindStart, bindEnd + '\n    };'.length);
-  const resetCalls = [];
-  const refreshCalls = [];
-  const toastCalls = [];
-  const makeBind = new Function(
-    'invokeSidecar', 'invokeSidecarAsync', 'showToast',
-    `let wcStudioCollapsed=true;${bindBlock};return bindCascadeDockActions;`,
-  );
-  const bindActions = makeBind(
-    (payload) => refreshCalls.push(payload),
-    async (payload) => {
-      resetCalls.push(payload);
-      return { ok: true, proxyStatus: resetResult.proxyStatus };
-    },
-    (message, isError) => toastCalls.push({ message, isError }),
-  );
-  const resetButton = {
-    disabled: false,
-    textContent: '重置代理',
-    onclick: null,
-    getAttribute: (name) => name === 'data-wc-act' ? 'reset-proxy' : null,
-  };
-  bindActions({ querySelectorAll: () => [resetButton] });
-  resetButton.onclick({ stopPropagation() {} });
-  await new Promise((resolve) => setImmediate(resolve));
-  assert.deepEqual(resetCalls, [{ action: 'cascadeResetProxy' }]);
-  assert.deepEqual(refreshCalls, [{ action: 'refreshTelemetry' }]);
-  assert.deepEqual(toastCalls, [{ message: '已重置', isError: false }]);
-  assert.equal(resetButton.textContent, '已重置');
-
-  console.log('PASS dock: in-flight merge, 10s reuse, forced re-probe, RPH until=0 and no-countdown labels');
-  console.log('PASS proxy dock: compact render, countdown, reset action and healthy-state restoration');
 } finally {
+  globalThis.fetch = originalFetch;
   if (originalHome === undefined) delete process.env.WEB_CASCADE_HOME;
   else process.env.WEB_CASCADE_HOME = originalHome;
   if (originalLog === undefined) delete process.env.WEB_CASCADE_LOG_PATH;
