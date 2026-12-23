@@ -43,9 +43,10 @@ flowchart TD
 
 - Clickable Beautify multi-pool dock with model selection, quota visibility, per-model status and connection probes.
 - Automatic routing or strict model lock, with AI Studio search enabled by default. Both modes share admission with manual probes. Upstream failures stop the turn.
+- **Per-channel concurrency and bounded continuation**: Gemini Web allows one external request and AI Studio allows two; native passthrough takes no external lease. A full channel queues locally for a short bounded poll and exits immediately on a route revision change. Transient HTTP 502/503, network timeout, or empty-frame failures get at most two automatic continuations (default 8s, 20s) of the same inference with completed tool results preserved. Authentication failures, security challenges, and quota exhaustion still hard-stop immediately.
 - **Bounded automatic fallback**: When automatic routing has executed no tools, a Web empty frame or Web-scoped cooldown, circuit, quota, or rate-limit failure can switch to at most one available AI Studio candidate. If that candidate fails, the turn stops without trying another Studio model. Authentication failures and security challenges block every channel, while a Web empty-frame cooldown does not block a manually locked Studio model.
 - Native Markdown rendering of relayed responses and image attachment passthrough.
-- Up to 8 tool calls and one tool-free summary within 10 inference calls per turn. History is limited to 24 messages and 36,000 characters. Tool output is limited to 3,000 characters per result and 12,000 in total. The request body has a 96 KiB soft limit. Plain-text calls have a 120-second timeout, complex calls have 180 seconds, and the 540-second turn deadline includes 45 seconds for wrap-up.
+- Up to 32 tool calls and 36 inference calls per turn, with a reserved tool-free summary. History is limited to 24 messages and 36,000 characters. Tool output is limited to 8,000 characters per result, using a rolling 32,000-character window that compresses older results. The request body has a 96 KiB soft limit. Plain-text calls have a 120-second timeout, complex calls have 180 seconds, and the 1,080-second turn deadline includes 60 seconds for wrap-up. Codex tasks launch asynchronously and are awaited in bounded slices within the same turn.
 - Lightweight, anchor-verified Beautify repair after compatible updates.
 - One-command installation and manifest-based rollback.
 
@@ -54,7 +55,7 @@ flowchart TD
 - Model selection and search toggles save route settings. Manual probes share quota, rate-limit, and cooldown admission. A 30-second timeout gives an unknown result.
 - Route updates use atomic replacement and revision checks. An invalid route file stops routing and stays available for recovery.
 - Requested and reported identities are recorded separately. Missing evidence is reported as unknown. Strict model locks require verified identity. Register known mappings in `modelAliases` or `thinkingTwins`, using the requested model ID as the key and the reported model ID as the value. If a tool might have had side effects before the turn fails, the hook stops the turn and lists the attempted operations.
-- Automatic retries are disabled. The example configuration keeps `webMultiTurn: false`.
+- `timeoutRetries` stays 0; bounded transient continuation uses `transientRetryDelaysMs` (default `[8000, 20000]`), and local admission queueing uses `waitForSharedAdmission`, `admissionWaitMs`, and `admissionPollMs`. The example configuration keeps `webMultiTurn: false`.
 
 ## Requirements and installation
 
@@ -121,7 +122,7 @@ node .\tests\test_reliability.mjs
 
 ### Gemini Web returns `ip_slot_full: rph limit reached`
 
-The local Gemini Web backend reached its per-IP hourly cap. Wait for the rolling window to release capacity before submitting a new request. P0-A backend settings are `per_ip_rpm=6`, `per_ip_rph=60`, `per_ip_concurrent=1`, `retry_attempts=1`, `retry_on_timeout=false`, and `proxy_cooldown_min=5`. The backend manages its runtime settings. The repository installer manages the hook and dock.
+The local Gemini Web backend reached its per-IP hourly cap. Wait for the rolling window to release capacity before submitting a new request. Current backend settings are `per_ip_rpm=6`, `per_ip_rph=180`, `per_ip_concurrent=1`, `retry_attempts=1`, `retry_on_timeout=false`, and `proxy_cooldown_min=5`. The hook shares the same hourly limit of 180 requests. The backend manages its runtime settings. The repository installer manages the hook and dock.
 
 ### Gemini Web returns `upstream returned no content frame` or `代理都在熔断冷却中`
 

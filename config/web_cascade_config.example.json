@@ -8,10 +8,17 @@
   "model": "group/neon-web-first",
   "timeoutMs": 180000,
   "timeoutRetries": 0,
-  "maxToolRounds": 8,
+  "waitForSharedAdmission": true,
+  "admissionWaitMs": 50000,
+  "admissionPollMs": 500,
+  "transientRetryDelaysMs": [
+    8000,
+    20000
+  ],
+  "maxToolRounds": 32,
   "maxHistoryMessages": 24,
   "maxHistoryChars": 36000,
-  "webMaxToolOutputChars": 3000,
+  "webMaxToolOutputChars": 8000,
   "webEmptyFrameCooldownMs": 60000,
   "webMultiTurn": false,
   "showSourceBadge": true,
@@ -74,11 +81,11 @@
     }
   },
   "plainTextTimeoutMs": 120000,
-  "turnDeadlineMs": 540000,
-  "finalizationReserveMs": 45000,
-  "webMaxTotalToolOutputChars": 12000,
+  "turnDeadlineMs": 1080000,
+  "finalizationReserveMs": 60000,
+  "webMaxTotalToolOutputChars": 32000,
   "webMaxPayloadBytes": 98304,
-  "maxExternalInferences": 10,
+  "maxExternalInferences": 36,
   "modelAliases": {},
   "thinkingTwins": {}
 }

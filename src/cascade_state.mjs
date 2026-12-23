@@ -19,14 +19,17 @@ export const ADMISSION_FILE = 'cascade-admission.json';
 
 const LOCK_WAIT_MS = 250;
 const LOCK_STALE_MS = 5000;
-const RATE_MINUTE_MS = 60000;
+// The upstream gateway timestamps arrivals independently of the hook. Allow a small transport margin.
+const RATE_MINUTE_MS = 61500;
 const RATE_HOUR_MS = 3600000;
 const RATE_MINUTE_LIMIT = 6;
-const RATE_HOUR_LIMIT = 60;
+export const RATE_HOUR_LIMIT = 180;
 const COOLDOWN_SECOND_MS = 300000;
 const COOLDOWN_HALF_OPEN_FAILURE_MS = 900000;
 const EMPTY_COOLDOWN = Object.freeze({ failures: 0, until: 0, reason: '' });
 const PROVIDERS = ['web', 'studio'];
+export const PROVIDER_CONCURRENCY = Object.freeze({ web: 1, studio: 2 });
+const MAX_ADMISSION_LEASES = 8;
 
 export function isAccountFailure(reason) {
   return reason === 'auth' || reason === 'security_challenge';
@@ -69,7 +72,7 @@ function reclaimStaleLock(lock) {
   }
 }
 
-function acquireLock(lock) {
+function acquireLock(lock, waitMs = LOCK_WAIT_MS) {
   const started = Date.now();
   const owner = join(lock, `owner-${process.pid}-${randomUUID()}`);
   for (;;) {
@@ -84,16 +87,16 @@ function acquireLock(lock) {
       if (!['EEXIST', 'ENOENT'].includes(error?.code)) throw error;
     }
     reclaimStaleLock(lock);
-    if (Date.now() - started >= LOCK_WAIT_MS) throw new Error('cascade state lock timeout');
+    if (Date.now() - started >= waitMs) throw new Error('cascade state lock timeout');
     sleepSync(5);
   }
 }
 
-function transaction(path, update) {
+function transaction(path, update, waitMs = LOCK_WAIT_MS) {
   const parent = dirname(path);
   mkdirSync(parent, { recursive: true });
   const lock = path + '.lock';
-  const owner = acquireLock(lock);
+  const owner = acquireLock(lock, waitMs);
   try {
     return update();
   } finally {
@@ -171,18 +174,21 @@ export function routeRevisionMatches(path, revision) {
   }
 }
 
-export function writeCascadeRoute(path, revision, changes, now = Date.now()) {
+export function writeCascadeRoute(path, revision, changes, now = Date.now(), expectedProbe) {
   if (!Number.isSafeInteger(revision) || revision < 0) throw new Error('invalid expected route revision');
   if (!isPlainObject(changes)) throw new Error('route changes must be an object');
   return transaction(path, () => {
     const current = readCascadeRoute(path);
     if (current.revision !== revision) return null;
-    if (revision === Number.MAX_SAFE_INTEGER) throw new Error('路由 revision 已达上限');
+    const probeOnly = Object.keys(changes).length === 1 && Object.hasOwn(changes, 'probe');
+    if (expectedProbe !== undefined &&
+        JSON.stringify(current.probe) !== JSON.stringify(normalizeProbe(expectedProbe))) return null;
+    if (!probeOnly && revision === Number.MAX_SAFE_INTEGER) throw new Error('路由 revision 已达上限');
     const next = validateRoute({
       ...current,
       ...changes,
-      updatedAt: Number.isFinite(Number(now)) ? Number(now) : Date.now(),
-      revision: revision + 1,
+      updatedAt: probeOnly ? current.updatedAt : (Number.isFinite(Number(now)) ? Number(now) : Date.now()),
+      revision: probeOnly ? revision : revision + 1,
     });
     atomicJson(path, next);
     return next;
@@ -199,36 +205,61 @@ function normalizeCooldown(raw) {
 
 function emptyAdmission() {
   return {
-    version: 2,
+    version: 3,
     account: { ...EMPTY_COOLDOWN },
     providers: { web: { ...EMPTY_COOLDOWN }, studio: { ...EMPTY_COOLDOWN } },
-    lease: null,
+    leases: [],
     requests: [],
   };
+}
+
+function normalizeLease(raw, fallbackProvider) {
+  const provider = raw?.provider ?? fallbackProvider;
+  if (!isPlainObject(raw) || typeof raw.id !== 'string' || !raw.id ||
+      !Number.isFinite(raw.until) || raw.until <= 0 || !PROVIDERS.includes(provider)) {
+    throw new Error('invalid admission lease');
+  }
+  const ownerPid = raw.ownerPid;
+  if (ownerPid !== undefined && (!Number.isSafeInteger(ownerPid) || ownerPid <= 0 || ownerPid > 0x7fffffff)) {
+    throw new Error('invalid admission lease owner');
+  }
+  return { id: raw.id, until: raw.until, provider, ...(ownerPid === undefined ? {} : { ownerPid }) };
+}
+
+function withCompatLease(state) {
+  return { ...state, lease: state.leases[0] || null };
 }
 
 function readBreaker(path) {
   const raw = readJson(path, emptyAdmission());
   if (!isPlainObject(raw)) throw new Error('invalid admission state');
   const next = emptyAdmission();
-  if (raw.version === 2) {
+  if (raw.version === 3) {
     next.account = normalizeCooldown(raw.account);
     for (const key of PROVIDERS) next.providers[key] = normalizeCooldown(raw.providers?.[key]);
+    const leases = raw.leases ?? [];
+    if (!Array.isArray(leases) || leases.length > MAX_ADMISSION_LEASES) {
+      throw new Error('invalid admission leases');
+    }
+    const ids = new Set();
+    for (const lease of leases) {
+      const normalized = normalizeLease(lease);
+      if (ids.has(normalized.id)) throw new Error('duplicate admission lease');
+      ids.add(normalized.id);
+      next.leases.push(normalized);
+    }
+  } else if (raw.version === 2) {
+    next.account = normalizeCooldown(raw.account);
+    for (const key of PROVIDERS) next.providers[key] = normalizeCooldown(raw.providers?.[key]);
+    if (raw.lease != null) next.leases.push(normalizeLease(raw.lease));
   } else if (raw.version === 1 || raw.version === undefined) {
     // Older files stored the Web breaker together with account and rate data.
     const previous = normalizeCooldown(raw);
     if (isAccountFailure(previous.reason)) next.account = previous;
     else next.providers.web = previous;
+    if (raw.lease != null) next.leases.push(normalizeLease(raw.lease, 'web'));
   } else {
     throw new Error('unsupported admission state version');
-  }
-  if (raw.lease != null) {
-    const provider = raw.version === 2 ? raw.lease?.provider : 'web';
-    if (!isPlainObject(raw.lease) || typeof raw.lease.id !== 'string' || !raw.lease.id ||
-        !Number.isFinite(raw.lease.until) || raw.lease.until <= 0 || !PROVIDERS.includes(provider)) {
-      throw new Error('invalid admission lease');
-    }
-    next.lease = { id: raw.lease.id, until: raw.lease.until, provider };
   }
   const requests = raw.requests ?? [];
   if (!Array.isArray(requests) || requests.length > 10000 ||
@@ -243,6 +274,34 @@ export function admissionPathFor(routePath) {
   return join(dirname(routePath), ADMISSION_FILE);
 }
 
+// One claim per user turn, independent of the per-POST admission lease.
+export function claimCascadeTurn(path, key, terminal = '', claimNew = true) {
+  if (typeof key !== 'string' || !key) throw new Error('invalid turn key');
+  return transaction(path, () => {
+    const current = readJson(path, null);
+    const same = current?.key === key;
+    if (same || terminal) {
+      const notify = terminal === 'system' && !(same && current.notified);
+      if (notify) atomicJson(path, { key, notified: true });
+      return { allowed: false, notify };
+    }
+    if (claimNew) atomicJson(path, { key, notified: false });
+    return { allowed: true, notify: false };
+  });
+}
+
+function leaseIsActive(lease, at) {
+  if (!lease || lease.until <= at) return false;
+  if (lease.ownerPid === undefined) return true; // Existing leases expire by their original deadline.
+  try {
+    process.kill(lease.ownerPid, 0);
+    return true;
+  } catch (error) {
+    // Only a confirmed missing process releases a lease. Access errors retain protection.
+    return error?.code !== 'ESRCH';
+  }
+}
+
 export function admitWeb(path, now = Date.now(), {
   provider = 'web', halfOpen = true, leaseMs = 540000, providerBlock,
 } = {}) {
@@ -252,11 +311,21 @@ export function admitWeb(path, now = Date.now(), {
   return transaction(path, () => {
     const state = readBreaker(path);
     const local = state.providers[provider];
+    const activeLeases = state.leases.filter(lease => leaseIsActive(lease, at));
+    if (activeLeases.length !== state.leases.length) {
+      state.leases = activeLeases;
+      atomicJson(path, state);
+    }
+    const limit = PROVIDER_CONCURRENCY[provider];
     const blocked = (scope, reason, until) => ({
       allowed: false, provider, scope, reason, until, failures: local.failures, halfOpen: false,
+      limit, active: activeLeases.filter(lease => lease.provider === provider).length,
     });
     if (state.account.until > at) return blocked('account', state.account.reason || 'cooldown', state.account.until);
-    if (state.lease?.until > at) return blocked('shared', 'inflight', state.lease.until);
+    const providerLeases = state.leases.filter(lease => lease.provider === provider);
+    if (providerLeases.length >= limit) {
+      return blocked('shared', 'inflight', Math.min(...providerLeases.map(lease => lease.until)));
+    }
 
     const retained = state.requests.filter(stamp => stamp > at - RATE_HOUR_MS).sort((a, b) => a - b);
     const lastMinute = retained.filter(stamp => stamp > at - RATE_MINUTE_MS);
@@ -274,12 +343,13 @@ export function admitWeb(path, now = Date.now(), {
     }
 
     const id = randomUUID();
-    state.lease = { id, provider, until: at + leaseDuration };
+    state.leases.push({ id, provider, until: at + leaseDuration, ownerPid: process.pid });
     state.requests = [...retained, at];
     atomicJson(path, state);
     return {
       allowed: true, provider, lease: id, until: 0, failures: local.failures,
       halfOpen: local.failures > 0, requests: state.requests.length,
+      limit, active: providerLeases.length + 1,
     };
   });
 }
@@ -294,9 +364,10 @@ export function settleWeb(path, admission, outcome, now = Date.now(), firstCoold
     const state = readBreaker(path);
     const local = state.providers[provider];
     const result = () => ({
-      ...state, failures: local.failures, until: Math.max(local.until, state.account.until),
+      ...withCompatLease(state), failures: local.failures, until: Math.max(local.until, state.account.until),
     });
-    if (!admission?.lease || admission.lease !== state.lease?.id || provider !== state.lease.provider) {
+    const index = state.leases.findIndex(lease => lease.id === admission?.lease && lease.provider === provider);
+    if (!admission?.lease || index < 0) {
       return result();
     }
     const suppliedUntil = Number.isFinite(Number(spec.until)) ? Number(spec.until) : 0;
@@ -318,10 +389,10 @@ export function settleWeb(path, admission, outcome, now = Date.now(), firstCoold
       local.until = Math.max(local.until, suppliedUntil, at + delay);
       local.reason = spec.type === 'empty' ? 'upstream_empty_frame' : String(spec.reason || 'half_open_failed');
     }
-    state.lease = null;
+    state.leases.splice(index, 1);
     atomicJson(path, state);
     return result();
-  });
+  }, LOCK_STALE_MS + 1000);
 }
 
 export const admitRequest = admitWeb;

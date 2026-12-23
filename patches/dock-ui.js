@@ -5,6 +5,7 @@
     const lastRoute=wc.lastRoute||wc.route||null;
     const web=wc.web||{}, studio=wc.studio||{};
     const proxyStatus=wc.proxyStatus||null;
+    const magpie=wc.magpie||{};
     const routeMode=routeState.mode||'auto';
     const routeProvider=routeState.provider||'web';
     const routeModel=routeState.model||'gemini-4-neon';
@@ -40,6 +41,38 @@
       const first=Math.min(...studioModels.map(m=>m.until));
       return '无可用 ('+fmtDockReset(new Date(first).toISOString()).split(' · ')[0]+')';
     })();
+    const webQuotaSummary=(()=>{
+      const slots=web.slots||[];
+      if(!slots.length)return '暂缺配额';
+      return slots.slice(0,2).map(w=>w.label+' '+Math.round(Math.max(0,Math.min(100,Number(w.pct)||0)))+'%').join(' · ');
+    })();
+    const webSummary=(()=>{
+      const parts=[];
+      if(lockedWeb)parts.push(routeLabel);
+      if(web.retry)parts.push('重试 '+timeText(web.retry));
+      else if(web.stale)parts.push('缓存 '+timeText(web.at));
+      parts.push(webQuotaSummary);
+      return parts.filter(Boolean).join(' · ')||'待核对';
+    })();
+    const magpieState=magpie.state||'error';
+    const magpieConnected=magpieState==='connected';
+    const magpieAction=magpie.action||(magpieConnected?'disconnect':'reconnect');
+    const magpieModel=magpieConnected
+      ?(magpie.model||'未记录模型')
+      :(magpie.reconnectModel||magpie.savedModel||'未记录模型');
+    const magpieStatus=magpieState==='error'
+      ?'状态异常'
+      :magpieConnected
+        ?'已接入'
+        :'已脱离 · 纯原生';
+    const magpieActionLabel=magpieConnected?'移出 Magpie':'重新接入';
+    const magpieConfirming=wcMagpieConfirmation===magpieAction;
+    const magpieConfirmLabel=magpieConnected?'确认移出':'确认重连';
+    const magpieBusy=Boolean(wcMagpieBusy);
+    const magpieBlocked=Boolean(magpie.error||magpie.inflight||magpieBusy);
+    const magpieHint=magpie.error
+      ||(magpie.inflight?(magpie.inflightError||'有外部请求在途，等待完成后再切换'):'')
+      ||(magpieConnected?'当前沿用 Magpie 模型接力':'当前不经过 Magpie，Beautify 面板仍可随时重连');
     const routeWithSearch=lockedStudio&&routeSearch?' (联网)':'';
     const routeModeLabel=routeError?'接力已停止':wc.enabled===false?'接力已关':lockedNative?'原生直通':routeMode==='locked'?'已锁':'自动接力';
     const autoName=lastRoute?.label||(lastRoute?.key==='studio'?'AI Studio':lastRoute?.key==='web'?'Gemini Web':lastRoute?.key==='native'?'反重力原生':'Gemini Web');
@@ -78,10 +111,53 @@
         el.onclick=event=>{
           event.stopPropagation();
           const act=el.getAttribute('data-wc-act');
-          if(act==='toggle-studio'){
-            wcStudioCollapsed=!wcStudioCollapsed;
-            el.setAttribute('aria-expanded',String(!wcStudioCollapsed));
-            root.getElementById('wcStudioBody').hidden=wcStudioCollapsed;
+          if(act==='toggle-studio'||act==='toggle-web'){
+            const isWeb=act==='toggle-web';
+            if(isWeb)wcWebCollapsed=!wcWebCollapsed;
+            else wcStudioCollapsed=!wcStudioCollapsed;
+            const collapsed=isWeb?wcWebCollapsed:wcStudioCollapsed;
+            el.setAttribute('aria-expanded',String(!collapsed));
+            const body=root.getElementById(isWeb?'wcWebBody':'wcStudioBody');
+            if(body)body.hidden=collapsed;
+            try{
+              localStorage.setItem(isWeb?'wc.web.collapsed':'wc.studio.collapsed',String(collapsed));
+            }catch{}
+          }
+          else if(act==='magpie-toggle'){
+            if(el.disabled||wcMagpieBusy)return;
+            const action=el.getAttribute('data-wc-magpie-action')||'';
+            if(wcMagpieConfirmation!==action){
+              wcMagpieConfirmation=action;
+              el.textContent=action==='disconnect'?'确认移出':'确认重连';
+              el.classList.add('wc-confirm');
+              return;
+            }
+            wcMagpieConfirmation='';
+            wcMagpieBusy=true;
+            el.disabled=true;
+            el.textContent='切换中…';
+            invokeSidecarAsync({
+              action:'cascadeMagpieToggle',confirm:true,expectedAction:action,
+            },45000).then(result=>{
+              wcMagpieBusy=false;
+              if(!result?.ok){
+                el.disabled=false;
+                el.textContent=el.getAttribute('data-wc-label')||'重试';
+                el.classList.remove('wc-confirm');
+                showToast(result?.error||'Magpie 切换失败，请刷新后重试',true);
+                return;
+              }
+              showToast(result.action==='disconnect'
+                ?'已移出 Magpie；Antigravity 将自动关闭并重启'
+                :'已重新接入 Magpie；Antigravity 将自动关闭并重启');
+              invokeSidecar({action:'refreshTelemetry'});
+            }).catch(()=>{
+              wcMagpieBusy=false;
+              el.disabled=false;
+              el.textContent=el.getAttribute('data-wc-label')||'重试';
+              el.classList.remove('wc-confirm');
+              showToast('Magpie 切换结果未知，请刷新状态',true);
+            });
           }
           else if(!routeError){
             const actions={

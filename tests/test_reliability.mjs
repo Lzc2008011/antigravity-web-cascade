@@ -16,6 +16,7 @@ import { mock } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import * as cascadeState from '../src/cascade_state.mjs';
 import { join } from 'node:path';
+import { runBeautifyFeatureTests } from './beautify_feature_tests.mjs';
 
 const testHome = mkdtempSync(fileURLToPath(new URL('./.cascade-reliability-', import.meta.url)));
 const originalHome = process.env.WEB_CASCADE_HOME;
@@ -30,9 +31,11 @@ const {
   classifyGatewayFailure,
   classifyGatewayFailureLive,
   computeProxyCooldown,
+  DEFAULT_TRANSIENT_RETRY_DELAYS_MS,
   queryLocalProxyStatus,
   sanitizeToolOutputForProvider,
   isRetryableGatewayFailure,
+  isTransientGatewayFailure,
   isMutatingToolCall,
   evaluateRepeatedAction,
   buildPromptCacheKey,
@@ -75,6 +78,7 @@ function loadDockRuntime(root, fetchImpl, clock, probe = probeLockedRoute) {
   const factory = new Function(
     'process', 'homedir', 'join', 'statSync', 'readFileSync', 'cascadeOpen', 'cascadeRead',
     'cascadeClose', 'Buffer', 'fetch', 'Date', 'cascadeImport',
+    'cascadeExistsSync', 'cascadeWriteFileSync', 'cascadeSpawnSync', 'cascadeSpawn',
     `${source}\nreturn cascadeDockRuntime;`,
   );
   return factory(
@@ -90,6 +94,10 @@ function loadDockRuntime(root, fetchImpl, clock, probe = probeLockedRoute) {
     fetchImpl,
     StubDate,
     async path => path.endsWith('cascade_state.mjs') ? cascadeState : { probeLockedRoute: probe },
+    existsSync,
+    writeFileSync,
+    () => assert.fail('unexpected real Magpie CLI process in dock fixture'),
+    () => assert.fail('unexpected detached restart process in dock fixture'),
   );
 }
 
@@ -140,6 +148,7 @@ function makeFixture(name) {
   writeFileSync(routePath, JSON.stringify(lockedRoute));
   writeFileSync(join(configRoot, 'web_cascade_config.json'), JSON.stringify({
     enabled: true, autoRepairBeautify: false, gatewayUrl: mockGateway, enableLocalTools: true,
+    transientRetryDelaysMs: [],
   }));
   return {
     root, configRoot, stateDir, routePath,
@@ -152,6 +161,7 @@ function makeFixture(name) {
         enableLocalTools: true,
         vision: { asked: false, seen: new Set() },
         started: options.now?.() ?? Date.now(),
+        transientRetryDelaysMs: [],
         fetch: fetchImpl,
         ...options,
       }, root, route);
@@ -174,7 +184,7 @@ function cliMockGateway() {
   };
 }
 
-function runHookProcess(fixture, mockFetchFactory, expectedRequests) {
+function runHookProcess(fixture, mockFetchFactory, expectedRequests, lastUserInput = '请把 once 写入 out.txt') {
   for (const name of ['web_cascade_hook.mjs', 'mcp_bridge.mjs', 'cascade_state.mjs']) {
     copyFileSync(new URL('../src/' + name, import.meta.url), join(fixture.stateDir, name));
   }
@@ -186,7 +196,8 @@ function runHookProcess(fixture, mockFetchFactory, expectedRequests) {
     cwd: fixture.root, encoding: 'utf8', timeout: 5000,
     env: { ...process.env, WEB_CASCADE_HOME: fixture.root },
     input: JSON.stringify({
-      conversationId: 'cli-fixture', cwd: fixture.root, invocationNum: 0, lastUserInput: '请把 once 写入 out.txt',
+      conversationId: 'cli-fixture', cwd: fixture.root, invocationNum: 0, lastUserInput,
+      transcriptPath: fixture.transcriptPath,
     }),
   });
   assert.ifError(output.error);
@@ -213,6 +224,8 @@ try {
   assert.match(rpm.message, /每分钟速率限制（RPM）/);
   assert.match(rpm.probeMessage, /RPM/);
   assert.equal(rpm.until, 0);
+  assert.equal(classifyGatewayFailure({status:429,error:'ip_slot_full: rpm limit reached',now}).kind,'rpm');
+  assert.equal(classifyGatewayFailure({status:429,error:'ip_slot_full',now}).kind,'local_slot_full');
 
   const resetAt = now + 75 * 60 * 1000;
   const quota = classifyGatewayFailure({
@@ -247,6 +260,7 @@ try {
   assert.equal(emptyFrame.kind, 'upstream_empty_frame');
   assert.equal(emptyFrame.cooldown, true);
   assert.equal(emptyFrame.retryable, false);
+  assert.equal(emptyFrame.transient, true);
   assert.equal(emptyFrame.until, 0);
   assert.match(emptyFrame.message, /具体原因未知|原因未知/);
   assert.doesNotMatch(emptyFrame.probeMessage, /上下文|换模型/);
@@ -284,7 +298,16 @@ try {
   assert.equal(proxyCircuitWithReset.kind, 'proxy_circuit');
   assert.equal(proxyCircuitWithReset.until, proxyReset);
   assert.equal(isRetryableGatewayFailure({ status: 0, error: 'upstream returned no content frame' }), false);
-  console.log('PASS empty-frame and proxy-circuit classification: clear non-quota errors, never retryable');
+  assert.equal(isTransientGatewayFailure({ status: 502, error: 'upstream returned no content frame' }), true);
+  assert.equal(isTransientGatewayFailure({ status: 503, error: 'gateway overloaded' }), true);
+  assert.equal(isTransientGatewayFailure({ status: 0, error: 'timeout' }), true);
+  assert.equal(isTransientGatewayFailure({ status: 503, error: '代理都在熔断冷却中' }), false);
+  assert.equal(isTransientGatewayFailure({ status: 401, error: 'unauthenticated' }), false);
+  assert.equal(isTransientGatewayFailure({ status: 403, error: 'security challenge' }), false);
+  assert.equal(isTransientGatewayFailure({ status: 429, error: 'quota exhausted' }), false);
+  assert.deepEqual(DEFAULT_TRANSIENT_RETRY_DELAYS_MS, [8000, 20000]);
+  assert.equal(classifyGatewayFailure({ status: 503, error: 'gateway overloaded' }).kind, 'upstream_unavailable');
+  console.log('PASS empty-frame, transient gateway and proxy-circuit classification: bounded retry only for transient failures');
 
   writeAdminFixture(testHome);
   const proxyNow = Date.UTC(2026, 11, 21, 2, 0, 0);
@@ -365,14 +388,14 @@ try {
 
   const noisyOutput = '\x1b[31mred\x1b[0m\x00\x07\tkeep\nline\r';
   assert.equal(sanitizeToolOutputForProvider(noisyOutput, 'web'), 'red\tkeep\nline\r');
-  const longOutput = 'a'.repeat(6123);
+  const longOutput = 'a'.repeat(12000);
   const shortenedWebOutput = sanitizeToolOutputForProvider(longOutput, 'web');
-  assert.ok(shortenedWebOutput.startsWith('a'.repeat(2900)));
-  assert.ok(shortenedWebOutput.length <= 3000);
+  assert.ok(shortenedWebOutput.startsWith('a'.repeat(7900)));
+  assert.ok(shortenedWebOutput.length <= 8000);
   assert.doesNotMatch(shortenedWebOutput, /触发上游空帧/);
   assert.ok(sanitizeToolOutputForProvider('1234567890', 'gemini-web/gemini-4-neon', 5).length <= 5);
-  const studioOutput = `\x1b[31m${'s'.repeat(6500)}\x00`;
-  assert.ok(sanitizeToolOutputForProvider(studioOutput, 'studio').length <= 3000);
+  const studioOutput = `\x1b[31m${'s'.repeat(10500)}\x00`;
+  assert.ok(sanitizeToolOutputForProvider(studioOutput, 'studio').length <= 8000);
   console.log('PASS provider tool-output sanitization: per-result ceiling and Web control-character sanitization');
 
   const readOnlyCommands = [
@@ -424,10 +447,12 @@ try {
   const example = JSON.parse(readFileSync(new URL('../config/web_cascade_config.example.json', import.meta.url), 'utf8'));
   for (const [key, value] of Object.entries({
     timeoutMs: 180000, timeoutRetries: 0, plainTextTimeoutMs: 120000,
-    maxToolRounds: 8, maxHistoryMessages: 24, maxHistoryChars: 36000,
-    webMaxToolOutputChars: 3000, webMaxTotalToolOutputChars: 12000, webMaxPayloadBytes: 98304,
-    webEmptyFrameCooldownMs: 60000, webMultiTurn: false, turnDeadlineMs: 540000, finalizationReserveMs: 45000,
+    admissionWaitMs: 50000, admissionPollMs: 500,
+    maxToolRounds: 32, maxExternalInferences: 36, maxHistoryMessages: 24, maxHistoryChars: 36000,
+    webMaxToolOutputChars: 8000, webMaxTotalToolOutputChars: 32000, webMaxPayloadBytes: 98304,
+    webEmptyFrameCooldownMs: 60000, webMultiTurn: false, turnDeadlineMs: 1080000, finalizationReserveMs: 60000,
   })) assert.equal(example[key], value, key);
+  assert.deepEqual(example.transientRetryDelaysMs, [8000, 20000]);
 
   const race = makeFixture('route-race');
   const original = cascadeState.readCascadeRoute(race.routePath);
@@ -462,8 +487,30 @@ try {
   assert.equal(readFileSync(race.routePath, 'utf8'), '{"mode":"locked",');
   const invalid = runHookProcess(race, () => () => { throw new Error('unexpected network request'); }, 0);
   assert.equal(invalid.terminationBehavior, 'terminate');
-  assert.match(invalid.injectSteps[0].systemMessage.systemMessage, /路由|cascade-route/);
+  assert.match(invalid.injectSteps[0].errorMessage.userMessage, /路由|cascade-route/);
+  assert.deepEqual(runHookProcess(race, () => () => { throw new Error('unexpected network request'); }, 0, '/native test'), {});
   console.log('PASS route: atomic revision, hot and live-owner lock kept, dead-owner and empty locks recovered, corrupt file blocks CLI');
+
+  const repeatedTurn = makeFixture('duplicate-user-turn');
+  repeatedTurn.transcriptPath = join(repeatedTurn.root, 'transcript.jsonl');
+  const userRow = { type: 'USER_INPUT', source: 'USER_EXPLICIT', step_index: 1, created_at: '2026-12-22T00:00:00Z', content: 'same user request' };
+  const writeTranscript = rows => writeFileSync(repeatedTurn.transcriptPath, rows.map(row => JSON.stringify(row)).join('\n'));
+  const mockReply = () => async (_url, init) => new Response(JSON.stringify({ model: JSON.parse(init.body).model, choices: [{ message: { content: 'done' }, finish_reason: 'stop' }] }), { status: 200 });
+  writeTranscript([userRow]);
+  const firstTurn = runHookProcess(repeatedTurn, mockReply, 1, userRow.content);
+  assert.equal(firstTurn.terminationBehavior, 'terminate');
+  assert.deepEqual(runHookProcess(repeatedTurn, mockReply, 0, userRow.content), { injectSteps: [], terminationBehavior: 'terminate' });
+  const terminalRow = { type: 'SYSTEM_MESSAGE', source: 'SYSTEM_SDK', step_index: 2, content: firstTurn.injectSteps[0].systemMessage.systemMessage };
+  writeTranscript([userRow, terminalRow]);
+  const guarded = runHookProcess(repeatedTurn, mockReply, 0, userRow.content);
+  assert.match(guarded.injectSteps[0].errorMessage.userMessage, /重复/);
+  const errorRow = { type: 'ERROR_MESSAGE', source: 'SYSTEM_SDK', step_index: 3, content: guarded.injectSteps[0].errorMessage.userMessage };
+  writeTranscript([userRow, terminalRow, errorRow]);
+  assert.deepEqual(runHookProcess(repeatedTurn, mockReply, 0, userRow.content), { injectSteps: [], terminationBehavior: 'terminate' });
+  const nextUser = { ...userRow, step_index: 4, created_at: '2026-12-22T00:00:01Z' };
+  writeTranscript([userRow, terminalRow, errorRow, nextUser]);
+  assert.ok(runHookProcess(repeatedTurn, mockReply, 1, nextUser.content).injectSteps[0].systemMessage);
+  console.log('PASS host duplicate turn suppressed before and after transcript reply; a new identical user message can continue');
 
   const clock = { now };
   const breaker = makeFixture('shared-breaker');
@@ -614,7 +661,7 @@ try {
   assert.deepEqual(changingModels, ['gemini-web/gemini-4-neon']);
   console.log('PASS auto fallback: at most one Studio candidate, no fallback after tools, account isolation, route-change stop');
 
-  const hold = makeFixture('one-concurrent');
+  const hold = makeFixture('per-channel-concurrency');
   let letFinish;
   let markSent;
   const sent = new Promise(resolve => { markSent = resolve; });
@@ -625,22 +672,103 @@ try {
     return reply('gemini-web/gemini-4-neon');
   });
   await sent;
-  assert.equal((await hold.ask(async () => assert.fail('concurrent fetch'), {}, studioRoute)).ok, false);
+  assert.equal((await hold.ask(modelResponse(studioNeon), { now: () => now }, studioRoute)).ok, true);
+  assert.equal((await hold.ask(async () => assert.fail('second concurrent Web fetch'), {}, lockedRoute)).ok, false);
+  assert.equal(cascadeState.admitWeb(
+    cascadeState.admissionPathFor(hold.routePath), now + 5, { provider: 'web' },
+  ).reason, 'inflight');
   letFinish();
   assert.equal((await active).ok, true);
 
+  const studioHold = makeFixture('studio-concurrency-two');
+  let finishFirstStudio;
+  let finishSecondStudio;
+  let markFirstStudio;
+  let markSecondStudio;
+  const firstStudioStarted = new Promise(resolve => { markFirstStudio = resolve; });
+  const secondStudioStarted = new Promise(resolve => { markSecondStudio = resolve; });
+  const firstStudioGate = new Promise(resolve => { finishFirstStudio = resolve; });
+  const secondStudioGate = new Promise(resolve => { finishSecondStudio = resolve; });
+  const firstStudio = studioHold.ask(async () => {
+    markFirstStudio();
+    await firstStudioGate;
+    return reply(studioNeon);
+  }, { now: () => now }, studioRoute);
+  await firstStudioStarted;
+  const secondStudio = studioHold.ask(async () => {
+    markSecondStudio();
+    await secondStudioGate;
+    return reply(studioNeon);
+  }, { now: () => now }, studioRoute);
+  await secondStudioStarted;
+  const thirdStudio = await studioHold.ask(async () => assert.fail('third concurrent Studio fetch'), {
+    now: () => now,
+  }, studioRoute);
+  assert.equal(thirdStudio.ok, false);
+  assert.equal(thirdStudio.failure.kind, 'inflight');
+  finishFirstStudio();
+  finishSecondStudio();
+  assert.equal((await firstStudio).ok, true);
+  assert.equal((await secondStudio).ok, true);
+
+  const orphan = makeFixture('orphan-lease');
+  const orphanPath = cascadeState.admissionPathFor(orphan.routePath);
+  const orphanCode = `import { admitWeb } from ${JSON.stringify(new URL('../src/cascade_state.mjs', import.meta.url).href)}; console.log(JSON.stringify(admitWeb(${JSON.stringify(orphanPath)}, ${now}, { leaseMs: 540000 })));`;
+  const orphanOwner = spawnSync(process.execPath, ['--input-type=module', '-e', orphanCode], { encoding: 'utf8', timeout: 5000 });
+  assert.equal(orphanOwner.status, 0, orphanOwner.stderr);
+  const orphanAdmission = JSON.parse(orphanOwner.stdout);
+  assert.equal(orphanAdmission.allowed, true);
+  const recoveredWeb = cascadeState.admitWeb(orphanPath, now + 1000, { provider: 'web' });
+  assert.equal(recoveredWeb.allowed, true);
+  const firstStudioLease = cascadeState.admitWeb(orphanPath, now + 1001, { provider: 'studio' });
+  const secondStudioLease = cascadeState.admitWeb(orphanPath, now + 1002, { provider: 'studio' });
+  assert.equal(firstStudioLease.allowed, true);
+  assert.equal(secondStudioLease.allowed, true);
+  assert.equal(cascadeState.admitWeb(orphanPath, now + 1003, { provider: 'studio' }).reason, 'inflight');
+  assert.equal(cascadeState.admitWeb(orphanPath, now + 1004, { provider: 'web' }).reason, 'inflight');
+  const staleSettle = cascadeState.settleWeb(orphanPath, orphanAdmission, 'release', now + 1005);
+  assert.equal(staleSettle.leases.length, 3);
+  const afterFirstStudio = cascadeState.settleWeb(orphanPath, firstStudioLease, 'release', now + 1006);
+  assert.equal(afterFirstStudio.leases.length, 2);
+  const replacementStudio = cascadeState.admitWeb(orphanPath, now + 1007, { provider: 'studio' });
+  assert.equal(replacementStudio.allowed, true);
+  cascadeState.settleWeb(orphanPath, secondStudioLease, 'release', now + 1008);
+  cascadeState.settleWeb(orphanPath, replacementStudio, 'release', now + 1009);
+  const finalOrphanState = cascadeState.settleWeb(orphanPath, recoveredWeb, 'release', now + 1010);
+  assert.equal(finalOrphanState.lease, null);
+  assert.deepEqual(finalOrphanState.leases, []);
+  assert.equal(finalOrphanState.requests.length, 5);
+  console.log('PASS orphaned request: dead owner recovered immediately, Web 1/Studio 2 slots and rate history retained');
+
+  const statusRace = makeFixture('probe-revision-race');
+  const originalRoute = cascadeState.readCascadeRoute(statusRace.routePath);
+  const resultDuringTelemetry = await statusRace.ask(async () => {
+    const status = { ...cascadeState.IDLE_PROBE, status: 'probing', at: now };
+    const updated = cascadeState.writeCascadeRoute(statusRace.routePath, originalRoute.revision, { probe: status }, now, originalRoute.probe);
+    assert.equal(updated.revision, originalRoute.revision);
+    assert.equal(cascadeState.writeCascadeRoute(statusRace.routePath, originalRoute.revision, { probe: cascadeState.IDLE_PROBE }, now, originalRoute.probe), null);
+    return reply('gemini-web/gemini-4-neon');
+  }, { routePath: statusRace.routePath });
+  assert.equal(resultDuringTelemetry.ok, true);
+  const selected = cascadeState.writeCascadeRoute(statusRace.routePath, originalRoute.revision, { mode: 'native', provider: 'native', model: '', probe: cascadeState.IDLE_PROBE });
+  assert.equal(selected.revision, originalRoute.revision + 1);
+  assert.deepEqual(runHookProcess(statusRace, () => () => { throw new Error('unexpected network request'); }, 0), {});
+  console.log('PASS probe updates preserve route revision, stale probe write rejected, native selection and direct handoff work');
+
   const rates = makeFixture('rates');
-  for (let i = 0; i < 60; i++) {
-    const at = now + Math.floor(i / 6) * 60_001;
+  assert.equal(cascadeState.RATE_HOUR_LIMIT, 180);
+  for (let i = 0; i < cascadeState.RATE_HOUR_LIMIT; i++) {
+    const at = now + Math.floor(i / 6) * 62_000;
     const studio = i % 2 === 1;
-    assert.equal((await rates.ask(modelResponse(studio ? studioNeon : 'gemini-web/gemini-4-neon'),
-      { now: () => at }, studio ? studioRoute : lockedRoute)).ok, true);
-    if (i === 5 || i === 59) {
+    const rateResult = await rates.ask(modelResponse(studio ? studioNeon : 'gemini-web/gemini-4-neon'),
+      { now: () => at }, studio ? studioRoute : lockedRoute);
+    assert.equal(rateResult.ok, true, `request ${i + 1}: ${rateResult.error || ''}`);
+    if (i === 5 || i === cascadeState.RATE_HOUR_LIMIT - 1) {
       assert.equal((await rates.ask(async () => assert.fail('budget fetch'), { now: () => at + 1 }, studioRoute)).ok, false);
     }
   }
-  assert.equal((await rates.ask(async () => assert.fail('hour budget fetch'), { now: () => now + 61_000 * 10 })).ok, false);
-  console.log('PASS admission: one concurrent request, 6 RPM and 60 RPH');
+  assert.equal((await rates.ask(async () => assert.fail('hour budget fetch'), { now: () => now + 61_000 * 30 })).ok, false);
+  console.log('PASS admission: one concurrent request, 6 RPM and 180 RPH');
 
   const studioCooldown = makeFixture('studio-cooldown');
   assert.equal((await studioCooldown.ask(async () => response(429, { error: 'quota exhausted' }),
@@ -655,7 +783,21 @@ try {
     }));
     assert.equal(cascadeState.admitWeb(legacyFile, now, { provider: 'studio' }).allowed, name === 'web');
   }
-  console.log('PASS provider isolation and version 1 admission-state migration');
+  const legacyV2 = makeFixture('legacy-v2-lease');
+  const legacyV2Path = cascadeState.admissionPathFor(legacyV2.routePath);
+  writeFileSync(legacyV2Path, JSON.stringify({
+    version: 2,
+    account: { failures: 0, until: 0, reason: '' },
+    providers: { web: { failures: 0, until: 0, reason: '' }, studio: { failures: 0, until: 0, reason: '' } },
+    lease: { id: 'legacy-web', provider: 'web', until: now + 60000 },
+    requests: [],
+  }));
+  const migratedStudio = cascadeState.admitWeb(legacyV2Path, now, { provider: 'studio' });
+  assert.equal(migratedStudio.allowed, true);
+  assert.equal(cascadeState.admitWeb(legacyV2Path, now + 1, { provider: 'web' }).reason, 'inflight');
+  cascadeState.settleWeb(legacyV2Path, migratedStudio, 'release', now + 2);
+  assert.equal(cascadeState.admitWeb(legacyV2Path, now + 60001, { provider: 'web' }).allowed, true);
+  console.log('PASS provider isolation and version 1/2 admission-state migration');
 
   const legacy = makeFixture('legacy-cooldown');
   writeFileSync(join(legacy.stateDir, 'cascade-web.until'), String(now + 60000));
@@ -768,6 +910,7 @@ try {
   const ui = readFileSync(new URL('../patches/dock-ui.js', import.meta.url), 'utf8');
   assert.doesNotMatch(markup + ui, /reset-proxy|cascadeResetProxy/);
   console.log('PASS dock: local-only selections, explicit probe, concurrent probe blocked, stale result discarded');
+  await runBeautifyFeatureTests();
 
   for (const [name, model, expected, headers] of [
     ['qualified', 'gemini-web/gemini-4-neon', 'verified'],
@@ -821,11 +964,299 @@ try {
   assert.equal(afterChange.ok, false);
   assert.equal(existsSync(join(changedRoute.root, 'stale.txt')), false);
 
+  const cancelled = makeFixture('cancel-on-switch');
+  let markNetworkStarted;
+  const networkStarted = new Promise(resolve => { markNetworkStarted = resolve; });
+  let aborted = false;
+  const oldRequest = cancelled.ask((_url, init) => {
+    markNetworkStarted();
+    return new Promise((_, reject) => init.signal.addEventListener('abort', () => {
+      aborted = true;
+      reject(init.signal.reason);
+    }, { once: true }));
+  }, { routePath: cancelled.routePath });
+  await networkStarted;
+  const switched = cascadeState.writeCascadeRoute(cancelled.routePath, 0, { provider: 'studio' });
+  const cancelledResult = await oldRequest;
+  assert.equal(cancelledResult.failure.kind, 'route_changed');
+  assert.equal(aborted, true);
+  assert.equal((await cancelled.ask(modelResponse(studioNeon), { routePath: cancelled.routePath }, switched)).ok, true);
+  console.log('PASS actual route selection aborts outstanding fetch, releases admission, and permits next provider');
+
+  const recovery = makeFixture('recoverable-tool-errors');
+  let recoveryCalls = 0;
+  const recoveredTurn = await recovery.ask(async (_url, init) => {
+    const body = JSON.parse(init.body);
+    recoveryCalls++;
+    if (recoveryCalls === 1) return toolReply(body.model, [toolCall('write-once','write_file',{path:'checkpoint.txt',content:'kept'})]);
+    if (recoveryCalls === 2) return toolReply(body.model, [toolCall('read-error','run_command',{command:"Get-ChildItem -LiteralPath '__does_not_exist__' -ErrorAction Stop"})]);
+    if (recoveryCalls === 3) {
+      assert.match(body.messages.at(-1).content, /Exit 1/);
+      return toolReply(body.model, [toolCall('command-error','run_command',{command:'exit 7'})]);
+    }
+    if (recoveryCalls === 4) {
+      assert.match(body.messages.at(-1).content, /Exit 7/);
+      assert.match(body.messages.at(-1).content, /禁止盲目重放/);
+      return toolReply(body.model, [toolCall('verify','read_file',{path:'checkpoint.txt'})]);
+    }
+    assert.equal(recoveryCalls, 5);
+    assert.match(body.messages.at(-1).content, /kept/);
+    return reply(body.model);
+  });
+  assert.equal(recoveredTurn.ok, true);
+  assert.equal(recoveryCalls, 5);
+  assert.equal(readFileSync(join(recovery.root,'checkpoint.txt'),'utf8'),'kept');
+  console.log('PASS long turn continues through ordinary failed read/command, retains write checkpoint, and returns final response');
+
+  const queued = makeFixture('local-rate-wait');
+  const queuedAdmission = cascadeState.admissionPathFor(queued.routePath);
+  for (let n = 0; n < 5; n++) {
+    const stamp = now - 59000 + n;
+    const admitted = cascadeState.admitWeb(queuedAdmission, stamp);
+    assert.ok(admitted.allowed);
+    cascadeState.settleWeb(queuedAdmission, admitted, 'release', stamp);
+  }
+  let queuedNow = now;
+  let sentPosts = 0;
+  const queuedResult = await queued.ask(async (_url, init) => {
+    const body = JSON.parse(init.body);
+    sentPosts++;
+    if (sentPosts === 1) return toolReply(body.model, [toolCall('list-next','list_dir',{path:'.'})]);
+    assert.ok(queuedNow >= now + 1000);
+    return reply(body.model);
+  }, { now: () => queuedNow, waitForSharedAdmission: true, waitForAdmission: async ms => { queuedNow += ms; } });
+  assert.equal(queuedResult.ok, true);
+  assert.equal(sentPosts, 2);
+  console.log('PASS rate-window wait resumes same multi-tool turn, only two real POST attempts');
+
+  const inflightQueue = makeFixture('admission-inflight-queue');
+  let releaseInflightWeb;
+  let markInflightWeb;
+  const inflightWebStarted = new Promise(resolve => { markInflightWeb = resolve; });
+  const inflightWebGate = new Promise(resolve => { releaseInflightWeb = resolve; });
+  const inflightFirst = inflightQueue.ask(async () => {
+    markInflightWeb();
+    await inflightWebGate;
+    return reply('gemini-web/gemini-4-neon');
+  }, { now: () => now });
+  await inflightWebStarted;
+  let queueClock = now;
+  let queuePolls = 0;
+  const queuedBehindInflight = await inflightQueue.ask(modelResponse('gemini-web/gemini-4-neon'), {
+    now: () => queueClock,
+    waitForSharedAdmission: true,
+    admissionWaitMs: 5000,
+    admissionPollMs: 25,
+    waitForAdmission: async ms => {
+      queueClock += ms;
+      queuePolls++;
+      if (queuePolls === 2) releaseInflightWeb();
+      if (queuePolls >= 2) await inflightFirst;
+    },
+  });
+  assert.equal(queuedBehindInflight.ok, true);
+  assert.equal((await inflightFirst).ok, true);
+  assert.ok(queuePolls >= 2);
+
+  const inflightTimeout = makeFixture('admission-inflight-timeout');
+  let releaseTimedWeb;
+  let markTimedWeb;
+  const timedWebStarted = new Promise(resolve => { markTimedWeb = resolve; });
+  const timedWebGate = new Promise(resolve => { releaseTimedWeb = resolve; });
+  const timedFirst = inflightTimeout.ask(async () => {
+    markTimedWeb();
+    await timedWebGate;
+    return reply('gemini-web/gemini-4-neon');
+  }, { now: () => now });
+  await timedWebStarted;
+  let timeoutClock = now;
+  const timedQueue = await inflightTimeout.ask(async () => assert.fail('timed-out queue must not fetch'), {
+    now: () => timeoutClock,
+    waitForSharedAdmission: true,
+    admissionWaitMs: 100,
+    admissionPollMs: 25,
+    waitForAdmission: async ms => { timeoutClock += ms; },
+  });
+  assert.equal(timedQueue.ok, false);
+  assert.equal(timedQueue.failure.kind, 'inflight');
+  assert.match(timedQueue.error, /并发槽位已满/);
+  releaseTimedWeb();
+  assert.equal((await timedFirst).ok, true);
+
+  const queueRouteCancel = makeFixture('admission-route-cancel');
+  let releaseRouteWeb;
+  let markRouteWeb;
+  const routeWebStarted = new Promise(resolve => { markRouteWeb = resolve; });
+  const routeWebGate = new Promise(resolve => { releaseRouteWeb = resolve; });
+  const routeWeb = queueRouteCancel.ask(async () => {
+    markRouteWeb();
+    await routeWebGate;
+    return reply('gemini-web/gemini-4-neon');
+  }, { now: () => now });
+  await routeWebStarted;
+  let routeQueueClock = now;
+  const cancelledQueue = await queueRouteCancel.ask(async () => assert.fail('route change must cancel queue'), {
+    now: () => routeQueueClock,
+    routePath: queueRouteCancel.routePath,
+    waitForSharedAdmission: true,
+    admissionWaitMs: 5000,
+    admissionPollMs: 25,
+    waitForAdmission: async ms => {
+      routeQueueClock += ms;
+      assert.ok(cascadeState.writeCascadeRoute(queueRouteCancel.routePath, 0, { search: false }));
+    },
+  });
+  assert.equal(cancelledQueue.ok, false);
+  assert.equal(cancelledQueue.routeChanged, true);
+  assert.equal(cancelledQueue.failure.kind, 'route_changed');
+  releaseRouteWeb();
+  assert.equal((await routeWeb).ok, true);
+  console.log('PASS local inflight queue: polls until slot release, times out cleanly and cancels on route revision change');
+
+  const nativeNoLock = makeFixture('native-no-admission');
+  writeFileSync(nativeNoLock.routePath, JSON.stringify({
+    mode: 'native', provider: 'native', model: '', search: true, revision: 0,
+  }));
+  assert.deepEqual(runHookProcess(nativeNoLock, () => () => {
+    throw new Error('native route must not call fetch');
+  }, 0), {});
+  assert.equal(existsSync(cascadeState.admissionPathFor(nativeNoLock.routePath)), false);
+  console.log('PASS native passthrough does not create or consume an external admission lease');
+
+  const retryFixture = makeFixture('transient-retry-after-tool');
+  const retryDelays = [];
+  let retryCalls = 0;
+  const retryResult = await retryFixture.ask(async (_url, init) => {
+    const body = JSON.parse(init.body);
+    retryCalls++;
+    if (retryCalls === 1) return toolReply(body.model, [toolCall('write-once', 'write_file', {
+      path: 'retry-once.txt', content: 'once',
+    })]);
+    if (retryCalls === 2) return response(502, { error: { message: 'upstream returned no content frame' } });
+    if (retryCalls === 3) return response(503, { error: { message: 'gateway overloaded' } });
+    assert.equal(retryCalls, 4);
+    const toolResult = body.messages.find(message => message.role === 'tool' && message.tool_call_id === 'write-once');
+    assert.ok(toolResult);
+    assert.match(toolResult.content, /OK: wrote/);
+    return reply(body.model);
+  }, {
+    now: () => now,
+    transientRetryDelaysMs: [8000, 20000],
+    sleep: async ms => { retryDelays.push(ms); },
+  });
+  assert.equal(retryResult.ok, true);
+  assert.equal(retryCalls, 4);
+  assert.equal(retryResult.executedTools.length, 1);
+  assert.deepEqual(retryDelays, [8000, 20000]);
+  assert.equal(readFileSync(join(retryFixture.root, 'retry-once.txt'), 'utf8'), 'once');
+
+  const retryExhausted = makeFixture('transient-retry-exhausted');
+  const exhaustedDelays = [];
+  let exhaustedCalls = 0;
+  const exhausted = await retryExhausted.ask(async () => {
+    exhaustedCalls++;
+    return response(502, { error: { message: 'upstream returned no content frame' } });
+  }, {
+    now: () => now,
+    transientRetryDelaysMs: [8000, 20000],
+    sleep: async ms => { exhaustedDelays.push(ms); },
+  });
+  assert.equal(exhausted.ok, false);
+  assert.equal(exhaustedCalls, 3);
+  assert.deepEqual(exhaustedDelays, [8000, 20000]);
+  assert.equal(exhausted.failure.kind, 'upstream_empty_frame');
+  const exhaustedState = JSON.parse(readFileSync(
+    cascadeState.admissionPathFor(retryExhausted.routePath), 'utf8',
+  ));
+  assert.equal(exhaustedState.providers.web.failures, 1);
+  assert.equal(exhaustedState.providers.studio.failures, 0);
+
+  const empty200 = makeFixture('transient-empty-200');
+  const empty200Delays = [];
+  let empty200Calls = 0;
+  const empty200Result = await empty200.ask(async () => {
+    empty200Calls++;
+    if (empty200Calls === 1) {
+      return response(200, {
+        model: 'gemini-web/gemini-4-neon',
+        choices: [{ finish_reason: 'stop', message: { content: '' } }],
+      });
+    }
+    return reply('gemini-web/gemini-4-neon');
+  }, {
+    now: () => now,
+    transientRetryDelaysMs: [7],
+    sleep: async ms => { empty200Delays.push(ms); },
+  });
+  assert.equal(empty200Result.ok, true);
+  assert.equal(empty200Calls, 2);
+  assert.deepEqual(empty200Delays, [7]);
+
+  const timeoutRetry = makeFixture('transient-timeout');
+  const timeoutDelays = [];
+  let timeoutCalls = 0;
+  const timeoutRetryResult = await timeoutRetry.ask(async () => {
+    timeoutCalls++;
+    if (timeoutCalls === 1) throw new Error('timeout');
+    return reply('gemini-web/gemini-4-neon');
+  }, {
+    now: () => now,
+    transientRetryDelaysMs: [5],
+    sleep: async ms => { timeoutDelays.push(ms); },
+  });
+  assert.equal(timeoutRetryResult.ok, true);
+  assert.equal(timeoutCalls, 2);
+  assert.deepEqual(timeoutDelays, [5]);
+
+  for (const [name, status, message, expectedKind] of [
+    ['auth', 401, 'unauthenticated', 'auth'],
+    ['challenge', 403, 'security challenge', 'security_challenge'],
+    ['quota', 429, 'quota exhausted', 'quota'],
+  ]) {
+    const hardStop = makeFixture('transient-hard-stop-' + name);
+    const hardDelays = [];
+    let hardCalls = 0;
+    const result = await hardStop.ask(async () => {
+      hardCalls++;
+      return response(status, { error: { message } });
+    }, {
+      now: () => now,
+      transientRetryDelaysMs: [5, 5],
+      sleep: async ms => { hardDelays.push(ms); },
+    });
+    assert.equal(result.ok, false, name);
+    assert.equal(result.failure.kind, expectedKind, name);
+    assert.equal(hardCalls, 1, name);
+    assert.deepEqual(hardDelays, [], name);
+  }
+
+  const retryRouteChange = makeFixture('transient-retry-route-change');
+  const retryRouteDelays = [];
+  let retryRouteCalls = 0;
+  const retryRouteResult = await retryRouteChange.ask(async () => {
+    retryRouteCalls++;
+    return response(502, { error: { message: 'upstream returned no content frame' } });
+  }, {
+    now: () => now,
+    routePath: retryRouteChange.routePath,
+    transientRetryDelaysMs: [1, 1],
+    sleep: async ms => {
+      retryRouteDelays.push(ms);
+      assert.ok(cascadeState.writeCascadeRoute(retryRouteChange.routePath, 0, { search: false }));
+    },
+  });
+  assert.equal(retryRouteResult.ok, false);
+  assert.equal(retryRouteResult.routeChanged, true);
+  assert.equal(retryRouteResult.failure.kind, 'route_changed');
+  assert.equal(retryRouteCalls, 1);
+  assert.deepEqual(retryRouteDelays, [1]);
+  console.log('PASS transient continuation: max two retries after completed tools, empty 200/timeout retry, hard-stop categories and route cancel');
+
   const mutation = makeFixture('mutation');
   const mutationResult = runHookProcess(mutation, cliMockGateway, 2);
   assert.equal(mutationResult.terminationBehavior, 'terminate');
   assert.equal(readFileSync(join(mutation.root, 'out.txt'), 'utf8'), 'once');
-  assert.match(mutationResult.injectSteps[0].systemMessage.systemMessage, /out\.txt/);
+  assert.match(mutationResult.injectSteps[0].errorMessage.userMessage, /out\.txt/);
   const mutationState = JSON.parse(readFileSync(cascadeState.admissionPathFor(mutation.routePath), 'utf8'));
   assert.equal(mutationState.providers.web.failures, 1);
   assert.equal(mutationState.requests.length, 2);
@@ -853,24 +1284,55 @@ try {
   const budget = makeFixture('budget');
   writeFileSync(join(budget.root, 'long.txt'), 'x'.repeat(8000));
   const bodies = [];
+  let budgetNow = now;
   const budgetResult = await budget.ask(async (_url, init) => {
     const body = JSON.parse(init.body);
+    assert.ok(Buffer.byteLength(init.body) <= 98304);
     bodies.push(body);
-    if (bodies.length === 3) {
+    budgetNow += 11000;
+    if (bodies.length === 9) {
       assert.equal(body.tools, undefined);
       return reply(body.model);
     }
     assert.ok(body.tools.length > 0);
     const calls = Array.from({ length: 4 }, (_, i) => toolCall(bodies.length + '-' + i, 'read_file', { path: 'long.txt' }));
     return toolReply(body.model, calls);
-  });
+  }, { now: () => budgetNow });
   assert.equal(budgetResult.ok, true);
-  assert.equal(budgetResult.executedTools.length, 8);
-  assert.equal(bodies.length, 3);
+  assert.equal(budgetResult.executedTools.length, 32);
+  assert.equal(bodies.length, 9);
   const toolOutput = bodies.flatMap(body => body.messages).filter(message => message.role === 'tool');
-  assert.ok(toolOutput.length >= 8);
-  assert.ok(toolOutput.every(message => message.content.length <= 3000));
-  assert.ok(bodies.at(-1).messages.filter(message => message.role === 'tool').reduce((n, message) => n + message.content.length, 0) <= 12000);
+  assert.ok(toolOutput.length >= 32);
+  assert.ok(toolOutput.every(message => message.content.length > 0 && message.content.length <= 8000));
+  assert.ok(bodies.at(-1).messages.filter(message => message.role === 'tool').reduce((n, message) => n + message.content.length, 0) <= 32000);
+  assert.ok(bodies.at(-1).messages.some(message => message.role === 'tool' && message.content.includes('较早的内容已压缩')));
+  assert.ok(bodies.at(-1).messages.findLast(message => message.role === 'tool').content.length > 3000);
+
+  const batchBudget = makeFixture('batch-budget');
+  let batchCalls = 0;
+  const batchResult = await batchBudget.ask(async (_url, init) => {
+    const body = JSON.parse(init.body);
+    if (++batchCalls === 1) return toolReply(body.model, Array.from({ length: 3 }, (_, index) => toolCall('batch-' + index, 'write_file', { path: 'not-written-' + index, content: 'x' })));
+    assert.equal(body.tools, undefined);
+    assert.ok(body.messages.filter(message => message.role === 'tool').every(message => message.content.includes('整批未执行')));
+    return reply(body.model);
+  }, { maxToolRounds: 2 });
+  assert.equal(batchResult.ok, true);
+  assert.equal(batchResult.executedTools.length, 0);
+  assert.equal(existsSync(join(batchBudget.root, 'not-written-0')), false);
+
+  const wideOutput = makeFixture('wide-current-turn');
+  let widthCalls = 0;
+  const written = '中'.repeat(40000);
+  const widthResult = await wideOutput.ask(async (_url, init) => {
+    const body = JSON.parse(init.body);
+    assert.ok(Buffer.byteLength(init.body) <= 98304);
+    if (++widthCalls === 1) return toolReply(body.model, [toolCall('huge-write', 'write_file', { path: 'wide.txt', content: written })]);
+    assert.ok(body.messages.some(message => message.content.includes('已完成的工具调用记录') && message.content.includes('wide.txt')));
+    return reply(body.model);
+  });
+  assert.equal(widthResult.ok, true);
+  assert.equal(readFileSync(join(wideOutput.root, 'wide.txt'),'utf8'), written);
 
   const payload = makeFixture('payload');
   const newest = '最新请求' + '新'.repeat(18_000);
@@ -893,7 +1355,7 @@ try {
   for (const [name, offset, complexTurn, cap] of [
     ['plain', 0, false, 120000],
     ['complex', 0, true, 180000],
-    ['reserve', 480000, true, 15000],
+    ['reserve', 1005000, true, 15000],
   ]) {
     const fixture = makeFixture('timeout-budget-' + name);
     let markStarted;
@@ -916,7 +1378,7 @@ try {
       mock.timers.reset();
     }
   }
-  console.log('PASS budgets: 8 tools, one tool-free summary, 3K/12K output, 96 KiB body, latest input and expired turn');
+  console.log('PASS long budgets: 32 tools, one tool-free summary, no empty results, rolling 8K/32K context, 96 KiB body, safe batch and deadline handling');
 
   assert.match(buildPromptCacheKey('conv-123', 'gemini-web/gemini-4-neon'), /^ag-cascade-[a-f0-9]{24}$/);
   assert.notEqual(buildPromptCacheKey('conv-123', 'gemini-web/gemini-4-neon'), buildPromptCacheKey('conv-456', 'gemini-web/gemini-4-neon'));

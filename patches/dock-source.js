@@ -4,12 +4,20 @@ const cascadeDockRuntime = (() => {
   const configRoot = join(runtimeHome, '.gemini', 'config');
   const scripts = join(configRoot, 'scripts');
   const quotaPath = join(runtimeHome, '.config', 'magpie', 'quotas.json');
+  const appliedPath = String(process?.env?.MAGPIE_APPLIED_PATH || '').trim()
+    || join(runtimeHome, '.config', 'magpie', 'applied.json');
   const routePath = join(scripts, 'cascade-route.json');
+  const admissionPath = join(scripts, 'cascade-admission.json');
+  const magpieStatePath = join(scripts, 'cascade-magpie-antigravity.json');
+  const magpieRestartScript = join(scripts, 'cascade-magpie-restart.ps1');
   const eventsPath = join(scripts, 'web_cascade.log');
   const modelsUrl = 'http://127.0.0.1:3425/v1/models';
   const proxyAdminFallback = 'http://127.0.0.1:8083';
   const proxyFailThreshold = 5;
   const modelTtlMs = 30_000;
+  const magpieRestartBufferMs = 1500;
+  const magpieRestartTimeoutSec = 30;
+  const antigravityDefaultModel = 'magpie/codex/gpt-6.2-sol';
   const memory = new Map();
   const fallbackModels = {
     web: ['gemini-4-neon', 'gemini-4-hydrogen'],
@@ -244,6 +252,331 @@ const cascadeDockRuntime = (() => {
     return readCascadeRoute(routePath);
   }
 
+  function readJsonFile(file, missing = null) {
+    try {
+      return JSON.parse(readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
+    } catch (error) {
+      if (error?.code === 'ENOENT') return missing;
+      throw error;
+    }
+  }
+
+  function existingPath(candidates, fallback) {
+    for (const candidate of candidates) {
+      if (candidate && cascadeExistsSync(candidate)) return candidate;
+    }
+    return fallback;
+  }
+
+  function localProgramsRoot() {
+    const env = process?.env || {};
+    return env.LOCALAPPDATA || join(runtimeHome, 'AppData', 'Local');
+  }
+
+  function pathEnvDirectories() {
+    const env = process?.env || {};
+    const raw = String(env.PATH || env.Path || env.path || '').trim();
+    if (!raw) return [];
+    const separator = process?.platform && process.platform !== 'win32' ? ':' : ';';
+    return raw.split(separator)
+      .map((entry) => entry.trim().replace(/^"|"$/g, ''))
+      .filter(Boolean);
+  }
+
+  function findExecutableOnPath(filename) {
+    for (const directory of pathEnvDirectories()) {
+      const candidate = join(directory, filename);
+      try {
+        if (cascadeExistsSync(candidate)) return candidate;
+      } catch {}
+    }
+    return '';
+  }
+
+  function magpieCliPath() {
+    const env = process?.env || {};
+    const localRoot = localProgramsRoot();
+    const explicit = String(env.MAGPIE_CLI || '').trim();
+    if (explicit) return explicit;
+    const onPath = findExecutableOnPath('magpie.com');
+    if (onPath) return onPath;
+    const localFallback = join(localRoot, 'Programs', 'magpie', 'magpie.com');
+    return existingPath([
+      localFallback,
+      join(runtimeHome, 'AppData', 'Local', 'Programs', 'magpie', 'magpie.com'),
+    ], localFallback);
+  }
+
+  function electronExecutablePath() {
+    const execPath = String(process?.execPath || '').trim();
+    if (!execPath) return '';
+    const isElectron = Boolean(process?.versions?.electron);
+    const looksAntigravity = /(^|[\\/])antigravity(\.exe)?$/i.test(execPath)
+      || /[\\/]antigravity[\\/]/i.test(execPath);
+    if (!isElectron && !looksAntigravity) return '';
+    try {
+      return cascadeExistsSync(execPath) ? execPath : '';
+    } catch {
+      return '';
+    }
+  }
+
+  function antigravityExePath() {
+    const env = process?.env || {};
+    const localRoot = localProgramsRoot();
+    const derived = join(localRoot, 'Programs', 'antigravity', 'Antigravity.exe');
+    return existingPath([
+      env.ANTIGRAVITY_EXE,
+      electronExecutablePath(),
+      derived,
+      join(runtimeHome, 'AppData', 'Local', 'Programs', 'antigravity', 'Antigravity.exe'),
+    ], derived);
+  }
+
+  function validMagpieModel(value) {
+    const model = String(value || '').trim();
+    return model.length <= 200 && /^[a-z0-9][a-z0-9._/@:+-]*$/i.test(model) ? model : '';
+  }
+
+  function readMagpieApplied() {
+    try {
+      if (!cascadeExistsSync(appliedPath)) {
+        return { exists: false, connected: false, model: '', error: '' };
+      }
+      const raw = readJsonFile(appliedPath, null);
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+        return { exists: true, connected: null, model: '', error: 'applied.json 内容无效' };
+      }
+      const node = Object.hasOwn(raw, 'antigravity') ? raw.antigravity : null;
+      if (typeof node === 'string') {
+        return { exists: true, connected: true, model: validMagpieModel(node), error: '' };
+      }
+      const fields = node && typeof node === 'object' ? node.fields : null;
+      const model = validMagpieModel(fields?.model || node?.model || '');
+      const connected = Boolean(node) && node?.connected !== false &&
+        node?.enabled !== false && node?.disabled !== true;
+      return { exists: true, connected, model, error: '' };
+    } catch (error) {
+      if (error?.code === 'ENOENT') {
+        return { exists: false, connected: false, model: '', error: '' };
+      }
+      return { exists: true, connected: null, model: '', error: '无法读取 applied.json，请先检查 Magpie 状态' };
+    }
+  }
+
+  function readSavedMagpieModel() {
+    try {
+      const raw = readJsonFile(magpieStatePath, null);
+      return validMagpieModel(raw?.model || '');
+    } catch {
+      return '';
+    }
+  }
+
+  function saveMagpieModel(model) {
+    const valid = validMagpieModel(model);
+    if (!valid) return;
+    cascadeWriteFileSync(
+      magpieStatePath,
+      JSON.stringify({ version: 1, model: valid, updatedAt: Date.now() }, null, 2) + '\n',
+      'utf8',
+    );
+  }
+
+  function activeAdmissionLease(now = Date.now()) {
+    let raw;
+    try {
+      raw = readJsonFile(admissionPath, null);
+    } catch (error) {
+      if (error?.code === 'ENOENT') return { active: false, error: '' };
+      return { active: true, error: '无法读取 cascade-admission.json，已拦截 Magpie 切换' };
+    }
+    if (!raw || typeof raw !== 'object') return { active: false, error: '' };
+    if (raw.leases !== undefined && !Array.isArray(raw.leases)) {
+      return { active: true, error: 'cascade-admission.json 槽位格式无效，已拦截 Magpie 切换' };
+    }
+    const leases = Array.isArray(raw.leases) ? raw.leases.slice() : [];
+    if (raw.lease && !leases.some((lease) => lease === raw.lease || (lease?.id && raw.lease?.id && lease.id === raw.lease.id))) {
+      leases.push(raw.lease);
+    }
+    for (const lease of leases) {
+      if (!lease || typeof lease !== 'object' || !(Number(lease.until) > now)) continue;
+      const ownerPid = Number(lease.ownerPid);
+      if (Number.isInteger(ownerPid) && ownerPid > 0 && typeof process?.kill === 'function') {
+        try {
+          process.kill(ownerPid, 0);
+        } catch (error) {
+          if (error?.code === 'ESRCH') continue;
+        }
+      }
+      return { active: true, error: '' };
+    }
+    return { active: false, error: '' };
+  }
+
+  function magpieStatus(now = Date.now()) {
+    const applied = readMagpieApplied();
+    const savedModel = readSavedMagpieModel();
+    const lease = activeAdmissionLease(now);
+    const appliedModel = validMagpieModel(applied.model);
+    const reconnectModel = savedModel || appliedModel || antigravityDefaultModel;
+    return {
+      state: applied.error ? 'error' : applied.connected ? 'connected' : 'disconnected',
+      connected: applied.connected,
+      model: applied.model,
+      savedModel,
+      reconnectModel,
+      action: applied.error ? '' : applied.connected ? 'disconnect' : 'reconnect',
+      inflight: lease.active,
+      inflightError: lease.error,
+      error: applied.error,
+      cli: magpieCliPath(),
+      executable: antigravityExePath(),
+    };
+  }
+
+  function runMagpieCli(args) {
+    const result = cascadeSpawnSync(magpieCliPath(), args, {
+      windowsHide: true,
+      encoding: 'utf8',
+      timeout: 20000,
+      shell: false,
+    });
+    if (result?.error) throw new Error('无法启动 Magpie CLI');
+    if (result?.status !== 0) {
+      throw new Error(`Magpie CLI 执行失败（退出码 ${result?.status ?? '未知'}）`);
+    }
+  }
+
+  function restartLauncherText() {
+    return [
+      "param([string]$Executable, [string]$ProcessName = 'Antigravity', [int]$TimeoutSeconds = 30, [int]$BufferMilliseconds = 1500)",
+      "Start-Sleep -Milliseconds ([Math]::Max(0, $BufferMilliseconds))",
+      "$targets = @(Get-Process -Name $ProcessName -ErrorAction SilentlyContinue)",
+      'foreach ($target in $targets) {',
+      '  try { if ($target.MainWindowHandle -ne 0) { [void]$target.CloseMainWindow() } } catch {}',
+      '}',
+      "$closeDeadline = (Get-Date).AddSeconds(12)",
+      "while (@(Get-Process -Name $ProcessName -ErrorAction SilentlyContinue).Count -gt 0 -and (Get-Date) -lt $closeDeadline) {",
+      '  Start-Sleep -Milliseconds 500',
+      '}',
+      "$stubborn = @(Get-Process -Name $ProcessName -ErrorAction SilentlyContinue)",
+      'foreach ($target in $stubborn) {',
+      '  try { Stop-Process -Id $target.Id -Force -ErrorAction Stop } catch {}',
+      '}',
+      "$deadline = (Get-Date).AddSeconds([Math]::Max(30, $TimeoutSeconds))",
+      "while ((Get-Process -Name $ProcessName -ErrorAction SilentlyContinue) -and ((Get-Date) -lt $deadline)) {",
+      '  Start-Sleep -Milliseconds 500',
+      '}',
+      "if (Get-Process -Name $ProcessName -ErrorAction SilentlyContinue) { exit 2 }",
+      "if (-not (Test-Path -LiteralPath $Executable -PathType Leaf)) { exit 3 }",
+      'Start-Process -FilePath $Executable',
+      '',
+    ].join('\r\n');
+  }
+
+  function scheduleAntigravityRestart() {
+    const executable = antigravityExePath();
+    if (!cascadeExistsSync(executable)) {
+      return { ok: false, error: '未找到 Antigravity.exe，无法安排安全重启' };
+    }
+    let child;
+    try {
+      cascadeWriteFileSync(magpieRestartScript, restartLauncherText(), 'utf8');
+      const systemRoot = process?.env?.SystemRoot || 'C:\\Windows';
+      const powershell = existingPath([
+        join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
+      ], 'powershell.exe');
+      child = cascadeSpawn(powershell, [
+        '-NoProfile',
+        '-NonInteractive',
+        '-WindowStyle', 'Hidden',
+        '-ExecutionPolicy', 'Bypass',
+        '-File', magpieRestartScript,
+        '-Executable', executable,
+        '-ProcessName', 'Antigravity',
+        '-TimeoutSeconds', String(magpieRestartTimeoutSec),
+        '-BufferMilliseconds', String(magpieRestartBufferMs),
+      ], {
+        detached: true,
+        stdio: 'ignore',
+        windowsHide: true,
+      });
+    } catch (error) {
+      return { ok: false, error: '无法安排安全重启：' + (error?.message || '启动延迟重启进程失败') };
+    }
+    if (!child || typeof child.unref !== 'function') {
+      return { ok: false, error: '无法启动延迟重启进程' };
+    }
+    child.unref();
+    return { ok: true, executable, launcher: magpieRestartScript, pid: child.pid || 0 };
+  }
+
+  function toggleMagpie(payload = {}) {
+    const state = magpieStatus();
+    if (state.error) return { ok: false, code: 'state_error', error: state.error, magpie: state };
+    if (state.inflight) {
+      return {
+        ok: false,
+        code: 'inflight',
+        error: state.inflightError || '检测到外部请求在途，请等待完成后再切换 Magpie',
+        magpie: state,
+      };
+    }
+    const action = state.action;
+    if (payload.expectedAction && payload.expectedAction !== action) {
+      return { ok: false, code: 'state_changed', error: 'Magpie 状态已变化，请重新确认', magpie: state };
+    }
+    if (payload.confirm !== true) {
+      return { ok: false, code: 'confirmation_required', error: 'Magpie 切换需要二次确认', magpie: state };
+    }
+    let targetModel = '';
+    try {
+      if (action === 'disconnect') {
+        saveMagpieModel(state.model || state.savedModel || antigravityDefaultModel);
+        runMagpieCli(['antigravity', 'disconnect']);
+      } else {
+        targetModel = validMagpieModel(state.reconnectModel) || antigravityDefaultModel;
+        runMagpieCli(['antigravity', targetModel]);
+      }
+    } catch (error) {
+      return {
+        ok: false,
+        code: 'cli_failed',
+        error: error?.message || 'Magpie CLI 执行失败',
+        magpie: magpieStatus(),
+      };
+    }
+    const next = magpieStatus();
+    if (next.error) {
+      return { ok: false, code: 'verify_failed', error: next.error, magpie: next };
+    }
+    if (action === 'disconnect' && next.connected !== false) {
+      return { ok: false, code: 'verify_failed', error: 'Magpie 移出后状态校验未通过', magpie: next };
+    }
+    if (action === 'reconnect' && (next.connected !== true || next.model !== targetModel)) {
+      return { ok: false, code: 'verify_failed', error: 'Magpie 重连后状态校验未通过', magpie: next };
+    }
+    const restart = scheduleAntigravityRestart();
+    if (!restart.ok) {
+      return {
+        ok: false,
+        code: 'restart_failed',
+        error: restart.error,
+        magpie: next,
+        changed: true,
+      };
+    }
+    return {
+      ok: true,
+      action,
+      model: action === 'reconnect' ? targetModel : state.model,
+      changed: true,
+      magpie: next,
+      restart: { scheduled: true, executable: restart.executable, pid: restart.pid },
+    };
+  }
+
   async function changeRoute(changes, onTick, expectedRevision) {
     const { IDLE_PROBE, readCascadeRoute, writeCascadeRoute } = await stateModule();
     const current = readCascadeRoute(routePath);
@@ -468,6 +801,7 @@ const cascadeDockRuntime = (() => {
       search: routeState.search,
       probe: routeState.probe,
       proxyStatus: liveProxyStatus,
+      magpie: magpieStatus(now),
       minute: Math.floor(now / 60000),
       web: {
         at: webCard?.at || 0,
@@ -523,7 +857,7 @@ const cascadeDockRuntime = (() => {
     const modelId = resolveModelId(current);
     const pending = writeCascadeRoute(routePath, current.revision, {
       probe: { status: 'probing', modelId, message: '测连中…', at, until: 0 },
-    });
+    }, at, current.probe);
     if (!pending) return { ok: false, error: '路由已更新，请刷新后重试' };
     onTick();
     let result;
@@ -534,14 +868,17 @@ const cascadeDockRuntime = (() => {
       result = { status: 'unknown', message: '测连结果未知', until: 0 };
     }
     const probe = { modelId, ...result, at: Date.now() };
-    if (!writeCascadeRoute(routePath, pending.revision, { probe })) {
+    if (!writeCascadeRoute(routePath, pending.revision, { probe }, Date.now(), pending.probe)) {
       return { ok: false, error: '测连期间路由已更新' };
     }
     onTick();
     return { ok: true, probe };
   }
 
-  return { snapshot, selectModel, setAuto, toggleSearch, forceProbe, refreshModels, readRoute, proxyStatus };
+  return {
+    snapshot, selectModel, setAuto, toggleSearch, forceProbe, refreshModels, readRoute,
+    proxyStatus, magpieStatus, toggleMagpie,
+  };
 })();
 
 const cascadeDockSnapshot = (cid) => cascadeDockRuntime.snapshot(cid);
@@ -552,9 +889,13 @@ function cascadeDockHandleInvoke(payload = {}, onTick = () => {}) {
     cascadeSetAuto: () => cascadeDockRuntime.setAuto(onTick, payload.revision),
     cascadeToggleSearch: () => cascadeDockRuntime.toggleSearch(onTick, payload.revision),
     cascadeProbe: () => cascadeDockRuntime.forceProbe(onTick, payload.revision),
+    cascadeMagpieToggle: () => cascadeDockRuntime.toggleMagpie(payload),
   };
   if (!Object.hasOwn(actions, payload.action)) return null;
   return Promise.resolve().then(actions[payload.action]).catch(() => ({
-    ok: false, error: '无法更新路由，请检查路由文件后刷新',
+    ok: false,
+    error: payload.action === 'cascadeMagpieToggle'
+      ? 'Magpie 切换失败，请检查状态后重试'
+      : '无法更新路由，请检查路由文件后刷新',
   })).then((data) => ({ replyId: payload.replyId, silent: true, data }));
 }

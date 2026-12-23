@@ -8,6 +8,7 @@ function record(method) {
 process.on('exit', () => record('exit'));
 const tool = name => ({ name, description: 'mock ' + version, inputSchema: { type: 'object' } });
 let state = 'new';
+let codexPolls = 0;
 for await (const line of createInterface({ input: process.stdin, crlfDelay: Infinity })) {
   const { id, method, params } = JSON.parse(line);
   record(method);
@@ -25,6 +26,13 @@ for await (const line of createInterface({ input: process.stdin, crlfDelay: Infi
       ? { tools: [tool('fail'), tool('excluded')] }
       : { tools: [tool('echo'), tool('denied')], nextCursor: 'second' } });
   } else if (method === 'tools/call') {
+    if (params.name === 'codex_run' || params.name === 'codex_wait') {
+      const waiting = params.name === 'codex_wait';
+      if (waiting) codexPolls++;
+      const report = { thread_id: 'fixture-codex-thread', turn_id: 'fixture-turn', status: codexPolls >= 2 ? 'completed' : 'inProgress', received_wait: params.arguments.wait_seconds, polls: codexPolls, latest_message: codexPolls >= 2 ? 'fixture delegate complete' : null };
+      send({ result: { content: [{ type: 'text', text: JSON.stringify(report) }] } });
+      continue;
+    }
     const isError = params.name === 'fail';
     const text = isError ? 'mock failure ' + process.env.MOCK_VALUE
       : JSON.stringify({ args: params.arguments, expanded: process.env.MOCK_LABEL === 'prefix-demo-value-suffix' });

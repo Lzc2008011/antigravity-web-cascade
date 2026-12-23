@@ -45,10 +45,11 @@ flowchart TD
 - **逐模型状态与测连**：Web 展示 Magpie 提供的实际额度百分比；Studio 按模型展示可用、冷却、测连及异常状态，仅显示已有数据。
 - **联网开关**：默认开启，控制 AI Studio 是否选择带有 `-search` 后缀的模型。
 - **路由与冷却**：严格锁定只调用选定模型，自动模式使用当轮主路由。两种模式和手动测连共享冷却与请求限制。上游失败会中止当轮。
+- **按通道并发与有限续接**：Gemini Web 并发 1、AI Studio 并发 2，原生直通不占外部锁；槽位满时本地短时轮询等待，路由 revision 变化立即退出。单步 HTTP 502/503、网络超时或偶发空帧最多自动续接 2 次（默认 8s、20s），只重发失败推理并保留已完成工具结果；鉴权、安全挑战和配额耗尽立即硬停。
 - **有限自动回退**：尚未执行工具的自动轮次中，Web 空帧或 Web 专属的冷却、熔断、配额与速率失败最多切换到一个可用的 AI Studio 候选；候选失败即中止，不遍历其他 Studio 模型。认证失败和安全挑战阻断全部通道；Web 空帧冷却不影响手动锁定的 Studio。
 - **原生 Markdown 接力渲染**：外部回复直接呈现在 Antigravity 对话中。
 - **图片透传**：支持本轮 JPEG、PNG、WebP 附件与明确指定的本地图片，通过 `view_image` 工具获取图像。
-- **多轮本地工具**：每轮最多 8 个工具，达到上限后可请求一次无工具总结，整轮最多 10 次推理。历史最多 24 条、36,000 字符，单工具输出最多 3,000 字符，累计最多 12,000 字符。请求体软限 96 KiB。纯文本单次 120 秒，复杂任务单次 180 秒，整轮 540 秒含 45 秒收尾。
+- **多轮本地工具**：每轮最多 32 个工具，整轮最多 36 次推理，预留无工具收尾。历史最多 24 条、36,000 字符，单工具输出最多 8,000 字符，工具结果使用滚动 32,000 字符窗口，旧结果按需压缩并保留摘要。请求体软限 96 KiB。纯文本单次 120 秒，复杂任务单次 180 秒，整轮 1,080 秒含 60 秒收尾。Codex 委派异步启动，在同轮内分段等待实际完成。
 - **轻量自动修复**：Hook 检查 Beautify 补丁标记，兼容的更新经锚点检查、语法校验和备份后重新应用。
 - **一键安装与回滚**：可预览变更，保留已有配置及路由选择，并按本地备份清单恢复。
 
@@ -112,7 +113,7 @@ $ctl = Join-Path $env:USERPROFILE '.gemini\config\scripts\cascade_ctl.ps1'
 & $ctl log
 ```
 
-在用户配置目录中编辑 `web_cascade_config.json` 可调整网关和历史等设置。将 `enableLocalTools` 设为 `false` 可关闭本地工具，将 `autoRepairBeautify` 设为 `false` 可关闭自动修复。P0-B 关闭自动重试，示例配置保持 `webMultiTurn: false`。
+在用户配置目录中编辑 `web_cascade_config.json` 可调整网关和历史等设置。将 `enableLocalTools` 设为 `false` 可关闭本地工具，将 `autoRepairBeautify` 设为 `false` 可关闭自动修复。`timeoutRetries` 保持 0；瞬时故障续接由 `transientRetryDelaysMs` 控制（默认 `[8000, 20000]`），并发排队由 `waitForSharedAdmission`、`admissionWaitMs` 和 `admissionPollMs` 控制。示例配置保持 `webMultiTurn: false`。
 
 ## 本地 MCP 桥接（v0.2.0）
 
@@ -145,7 +146,7 @@ node .\tests\test_reliability.mjs
 
 ### Gemini Web 返回 `ip_slot_full: rph limit reached`
 
-本机 Gemini Web 后端的单 IP 小时配额已经用完。请等待滚动窗口释放，再重新发起请求。P0-A 的后端参数为 `per_ip_rpm=6`、`per_ip_rph=60`、`per_ip_concurrent=1`、`retry_attempts=1`、`retry_on_timeout=false`、`proxy_cooldown_min=5`。由后端管理运行时配置，安装脚本管理仓库自己的 Hook 和面板文件。
+本机 Gemini Web 后端的单 IP 小时配额已经用完。请等待滚动窗口释放，再重新发起请求。当前后端参数为 `per_ip_rpm=6`、`per_ip_rph=180`、`per_ip_concurrent=1`、`retry_attempts=1`、`retry_on_timeout=false`、`proxy_cooldown_min=5`。Hook 的共享小时请求上限同为 180。由后端管理运行时配置，安装脚本管理仓库自己的 Hook 和面板文件。
 
 ### Gemini Web 返回 `upstream returned no content frame` 或 `代理都在熔断冷却中`
 

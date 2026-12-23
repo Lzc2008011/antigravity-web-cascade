@@ -3,7 +3,7 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync,
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { MCP_META_TOOLS, loadMcpBridgeConfig, createMcpBridgeSession } from '../src/mcp_bridge.mjs';
-import { executeMcpTool, shouldPassthroughToNative } from '../src/web_cascade_hook.mjs';
+import { executeMcpTool, isMutatingToolCall, runExternalCascadeLoop, shouldPassthroughToNative } from '../src/web_cascade_hook.mjs';
 
 const root = mkdtempSync(fileURLToPath(new URL('./.cascade-mcp-', import.meta.url)));
 const scripts = join(root, 'scripts');
@@ -89,6 +89,41 @@ try {
   assert.match(output, /截断/);
   console.log('PASS tools/call, null arguments, env expansion, error redaction and truncation');
 
+  const codexConfig = load({ timeoutMs: 30000, allowedServers: ['codex'], servers: { codex: server } });
+  const codex = open(codexConfig);
+  const delegateStart = JSON.parse(await codex.callTool('codex', 'codex_run', { prompt: 'mock delegate', wait_seconds: 240 }, Date.now()+60000));
+  assert.equal(delegateStart.status, 'inProgress');
+  assert.equal(delegateStart.received_wait, 0);
+  assert.equal(codex.pendingCodexThreads().length, 1);
+  const completed = JSON.parse(await codex.callTool('codex', 'codex_wait', { thread_id: delegateStart.thread_id, wait_seconds: 60 }, Date.now()+60000));
+  assert.equal(completed.status, 'completed');
+  assert.equal(completed.polls, 2);
+  assert.ok(completed.received_wait <= 20);
+  assert.equal(codex.pendingCodexThreads().length, 0);
+  assert.equal(isMutatingToolCall('mcp_call_tool', { server: 'codex', tool: 'codex_wait' }), false);
+
+  const autoRoot=join(root,'auto-delegation');
+  mkdirSync(autoRoot);
+  let externalCalls=0;
+  const model='gemini-web/gemini-4-neon';
+  const autoDelegation=await runExternalCascadeLoop([{role:'user',content:'delegate a task and finish'}],{
+    gatewayUrl:'http://127.0.0.1:3425/v1/chat/completions', cid:'mock-autowait', stateDir:autoRoot, home:root,
+    enableLocalTools:true, vision:{asked:false,seen:new Set()}, mcpBridgeRuntime:codexConfig,
+    fetch:async(_url,init)=>{
+      externalCalls++;
+      const body=JSON.parse(init.body);
+      let message;
+      if(externalCalls===1) message={content:'',tool_calls:[{id:'delegate',type:'function',function:{name:'mcp_call_tool',arguments:JSON.stringify({server:'codex',tool:'codex_run',arguments:{prompt:'mock delegate'}})}}]};
+      else if(externalCalls===2) message={content:'task dispatched'};
+      else {assert.match(body.messages.at(-1).content,/fixture delegate complete/);message={content:'reviewed completed delegate'};}
+      return new Response(JSON.stringify({model,choices:[{message,finish_reason:message.tool_calls?'tool_calls':'stop'}]}),{status:200});
+    },
+  },autoRoot,{mode:'locked',provider:'web',model:'gemini-4-neon',search:true,revision:0});
+  assert.equal(autoDelegation.ok,true);
+  assert.equal(autoDelegation.reply,'reviewed completed delegate');
+  assert.equal(externalCalls,3);
+  console.log('PASS asynchronous Codex launch, local segmented wait, and automatic wait before final reply');
+
   // Exercise the same relative imports after installation without touching the user profile.
   for (const name of ['mcp_bridge.mjs', 'cascade_state.mjs', 'web_cascade_hook.mjs']) {
     copyFileSync(new URL('../src/' + name, import.meta.url), join(scripts, name));
@@ -117,7 +152,7 @@ try {
   await session.closeAll();
   await assert.rejects(session.listTools('local'), /关闭/);
   const started = events().filter(e => e.method === 'initialize').map(e => e.pid);
-  assert.equal(started.length, 3);
+  assert.equal(started.length, 5);
   assert.deepEqual(events().filter(e => e.method === 'exit').map(e => e.pid).sort(), started.sort());
   for (const pid of started) assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
   console.log('PASS closeAll, all mock processes exited');

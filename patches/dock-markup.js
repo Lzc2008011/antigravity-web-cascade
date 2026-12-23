@@ -67,10 +67,10 @@
     }).join('');
     const studioUsage='<div class="wc-usage">今日 '+escHtml(studio.usage||'—')+(studio.usage?' tokens':'用量未返回')+'</div>';
     const routeActions=routeMode==='locked'
-      ?'<div class="wc-route-acts"><button type="button" class="wc-act" data-wc-act="probe"'+(probe.status==='probing'&&Date.now()-probe.at<35000?' disabled':'')+'>测连</button><button type="button" class="wc-act" data-wc-act="auto">自动</button></div>'
+      ?'<div class="wc-route-acts"><button type="button" class="wc-act" data-wc-act="probe"'+(probe.status==='probing'&&Date.now()-probe.at<35000?' disabled':'')+'>测连</button><button type="button" class="wc-act" data-wc-act="auto">自动</button><button type="button" class="wc-act wc-native-direct" data-wc-act="select-model" data-wc-provider="native" aria-pressed="false">原生直通</button></div>'
       :lockedNative
-        ?'<div class="wc-route-acts"><button type="button" class="wc-act" data-wc-act="auto">自动</button></div>'
-        :'';
+        ?'<div class="wc-route-acts"><button type="button" class="wc-act" data-wc-act="auto">自动</button><button type="button" class="wc-act wc-native-direct on" data-wc-act="select-model" data-wc-provider="native" aria-pressed="true">原生直通</button></div>'
+        :'<div class="wc-route-acts"><button type="button" class="wc-act on" data-wc-act="auto" aria-pressed="true">自动</button><button type="button" class="wc-act wc-native-direct" data-wc-act="select-model" data-wc-provider="native" aria-pressed="false">原生直通</button></div>';
     let probeMessage='';
     if(probeAlert){
       const reset=probe.status==='cooldown'&&probe.until?' · '+fmtDockReset(new Date(probe.until).toISOString()):'';
@@ -79,13 +79,23 @@
     }
     const nativeHeader='<div class="hd wc-pool'+(lockedNative?' wc-active':'')+'" title="反重力原生额度。点击“原生剩余”切回原生直通；右侧标签只改变额度显示。">'+
       '<button type="button" class="wc-native-btn" data-wc-act="select-model" data-wc-provider="native" aria-pressed="'+lockedNative+'"><i class="wc-dot"></i>原生剩余</button>'+poolTabsHtml+'</div>';
+    const magpieControl='<div class="wc-magpie'+(magpieConnected?' wc-connected':'')+(magpieBlocked?' wc-blocked':'')+'" title="'+escHtml(magpieHint)+'">'+
+      '<div class="wc-magpie-copy"><span class="wc-magpie-title"><i class="wc-dot"></i>Magpie 接力</span>'+
+      '<span class="wc-magpie-state">'+escHtml(magpieStatus)+'</span>'+
+      '<span class="wc-magpie-model">'+escHtml(magpieModel)+'</span>'+
+      (magpie.inflight?'<span class="wc-magpie-warn">有请求在途</span>':'')+'</div>'+
+      '<button type="button" class="wc-magpie-btn'+(magpieConnected?' wc-disconnect':'')+(magpieConfirming?' wc-confirm':'')+'" data-wc-act="magpie-toggle" data-wc-magpie-action="'+escHtml(magpieAction)+'" data-wc-label="'+escHtml(magpieActionLabel)+'"'+(magpieBlocked?' disabled':'')+'>'+escHtml(magpieBusy?'切换中…':magpieConfirming?magpieConfirmLabel:magpieActionLabel)+'</button></div>';
     const proxyStatusHtml=wcProxyStatusHtml(wc.proxyStatus,Date.now());
+    const webHeader='<div class="hd wc-pool'+(lockedWeb?' wc-active':'')+'">'+
+      '<button type="button" class="hd-left wc-web-toggle" data-wc-act="toggle-web" aria-controls="wcWebBody" aria-expanded="'+!wcWebCollapsed+'" title="点击展开或收起 Gemini Web · '+escHtml(webSummary)+'">'+
+      '<span>Gemini Web</span><span class="wc-summary"> · '+escHtml(webSummary)+'</span></button></div>';
     const cascadeRows=
       '<div class="wc-route" title="'+routeTitle+'"><div class="wc-route-main"><span>'+routeModeLabel+'</span><strong>'+escHtml(routeName)+'</strong></div>'+routeActions+'</div>'+
       probeMessage+
-      wcTitle('web','Gemini Web','<span class="wc-note'+(web.retry||web.stale?' wc-alert':'')+'">'+escHtml(webHint)+'</span>','Magpie 最近同步 '+(timeText(web.at)||'未知')+'，百分比为真实剩余量')+
-      proxyStatusHtml+
-      wcBars(web.slots||[])+webPills+
+      magpieControl+
+      webHeader+
+      '<div id="wcWebBody"'+(wcWebCollapsed?' hidden':'')+'>'+
+      proxyStatusHtml+wcBars(web.slots||[])+webPills+'</div>'+
       '<div class="div"></div>'+
       studioHeader+'<div id="wcStudioBody"'+(wcStudioCollapsed?' hidden':'')+'>'+studioRows+studioUsage+'</div>'+
       '<div class="div"></div>'+

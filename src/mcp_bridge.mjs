@@ -15,7 +15,7 @@ export const MCP_META_TOOLS = [
   } },
   { type: 'function', function: {
     name: 'mcp_call_tool',
-    description: '调用已发现的本地 MCP 工具。',
+    description: '调用已发现的本地 MCP 工具。Codex 的 codex_run 异步启动任务，返回 thread_id；codex_wait 会在本地分段等待完成。',
     parameters: { type: 'object', properties: {
       server: { type: 'string', description: 'mcp_list_tools 返回的本地服务名。' },
       tool: { type: 'string', description: '该服务的完整工具名。' },
@@ -118,6 +118,16 @@ function formatResult(result, server, limit) {
   return truncate(text, limit);
 }
 
+function codexReports(result) {
+  if (result?.isError) return [];
+  const text = result?.content?.find(block => block?.type === 'text')?.text;
+  if (typeof text !== 'string') return [];
+  try {
+    const value = JSON.parse(text);
+    return (Array.isArray(value) ? value : [value]).filter(report => typeof report?.thread_id === 'string' && typeof report?.status === 'string');
+  } catch { return []; }
+}
+
 // Include service definition identity so inline overrides cannot reuse stale disk discovery.
 const serviceKey = (cfg, server) => createHash('sha256')
   .update(JSON.stringify(cfg.stdioServers[server])).digest('hex');
@@ -157,6 +167,7 @@ export function createMcpBridgeSession(bridgeCfg) {
   const clients = new Map();
   const retiring = new Set();
   const discoveries = new Map();
+  const delegatedThreads = new Map();
   let closed = false;
 
   function service(server) {
@@ -206,10 +217,10 @@ export function createMcpBridgeSession(bridgeCfg) {
     return new Error(message + (client.stderr.length ? '（已捕获 stderr ' + client.stderr.length + ' 字符）' : ''));
   }
 
-  function request(client, method, params, deadlineMs) {
+  function request(client, method, params, deadlineMs, timeoutMs = bridgeCfg.timeoutMs) {
     if (client.closing) return Promise.reject(new Error('MCP 子进程已关闭'));
     const remaining = Number.isFinite(deadlineMs) ? deadlineMs - Date.now() - 4000 : Infinity;
-    const timeout = Math.min(bridgeCfg.timeoutMs, Math.max(1000, remaining));
+    const timeout = Math.min(timeoutMs, Math.max(1000, remaining));
     const id = ++client.nextId;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => retire(client, failure(client, 'MCP ' + method + ' 请求超时'), true), timeout);
@@ -295,7 +306,18 @@ export function createMcpBridgeSession(bridgeCfg) {
     try { return await pending; } finally { discoveries.delete(server); }
   }
 
-  return {
+  function rememberCodex(result) {
+    const reports = codexReports(result);
+    for (const report of reports) delegatedThreads.set(report.thread_id, report);
+    return reports;
+  }
+
+  function pendingThreads() {
+    return [...delegatedThreads.values()].filter(report => ['inProgress', 'waitingForInput'].includes(report.status))
+      .map(report => ({ thread_id: report.thread_id, status: report.status, turn_id: report.turn_id, pending_requests: report.pending_requests }));
+  }
+
+  const session = {
     listServers() {
       return { servers: bridgeCfg.enabled && !closed ? Object.keys(bridgeCfg.stdioServers) : [],
         note: '仅本地 stdio 可桥接，宿主 OAuth 远程 MCP 不可直接桥接' };
@@ -306,13 +328,55 @@ export function createMcpBridgeSession(bridgeCfg) {
       return (await discover(server, deadlineMs)).filter(tool => toolAllowed(bridgeCfg, server, tool.name) &&
         (!keyword || (tool.name + ' ' + tool.description).toLowerCase().includes(keyword)));
     },
-    async callTool(server, tool, args = {}, deadlineMs) {
+    async callTool(server, tool, args = {}, deadlineMs, checkRoute) {
       const definition = service(server);
       if (typeof tool !== 'string' || !tool.trim() || !toolAllowed(bridgeCfg, server, tool)) throw new Error('MCP 工具不符合 toolFilters 规则或名称无效');
       if (!plainObject(args)) throw new Error('MCP arguments 必须是纯对象');
       const client = await connect(server, deadlineMs);
+      if (server === 'codex' && tool === 'codex_wait') {
+        const desired = Number.isInteger(args.wait_seconds) && args.wait_seconds >= 0 ? Math.min(args.wait_seconds, 1800) : 240;
+        const until = Math.min(Date.now() + desired * 1000, Number.isFinite(deadlineMs) ? deadlineMs - 5000 : Infinity);
+        const sliceMax = Math.max(0, Math.min(20, Math.floor((bridgeCfg.timeoutMs - 5000) / 1000)));
+        let result;
+        do {
+          checkRoute?.();
+          const slice = Math.max(0, Math.min(sliceMax, Math.floor((until - Date.now()) / 1000)));
+          result = await request(client, 'tools/call', { name: tool, arguments: { ...args, wait_seconds: slice } }, deadlineMs);
+          const reports = rememberCodex(result);
+          checkRoute?.();
+          if (!reports.length || result?.isError || desired === 0 || sliceMax === 0 ||
+              (args.mode === 'any' ? reports.some(report => report.status !== 'inProgress') : reports.every(report => report.status !== 'inProgress'))) break;
+          if (Date.now() < until && slice === 0) break;
+          if (Date.now() < until) await new Promise(resolve => setTimeout(resolve, Math.min(250, Math.max(0, until - Date.now()))));
+        } while (Date.now() < until);
+        return formatResult(result, definition, bridgeCfg.maxOutputChars);
+      }
+      if (server === 'codex' && ['codex_run', 'codex_review', 'codex_respond', 'codex_steer'].includes(tool)) {
+        checkRoute?.();
+        // Startup/approval may take time, but never block the transport for the worker's entire execution.
+        const result = await request(client, 'tools/call', { name: tool, arguments: { ...args, wait_seconds: 0 } }, deadlineMs, Math.max(bridgeCfg.timeoutMs, 90000));
+        rememberCodex(result);
+        return formatResult(result, definition, bridgeCfg.maxOutputChars);
+      }
       const result = await request(client, 'tools/call', { name: tool, arguments: args }, deadlineMs);
+      if (server === 'codex' && tool === 'codex_models' && !result?.isError) {
+        try {
+          const models = JSON.parse(result.content?.find(block => block?.type === 'text')?.text || '');
+          if (Array.isArray(models)) {
+            return JSON.stringify(models.map(model => ({ id: model.id ?? model.model, name: model.displayName ?? model.name,
+              ...(model.supportedReasoningEfforts?.length ? { efforts: model.supportedReasoningEfforts.map(effort => effort.reasoningEffort ?? effort) } : {}) })));
+          }
+        } catch {}
+      }
+      if (server === 'codex') rememberCodex(result);
       return formatResult(result, definition, bridgeCfg.maxOutputChars);
+    },
+    pendingCodexThreads: pendingThreads,
+    async waitForPendingCodex(deadlineMs, checkRoute) {
+      const running = pendingThreads().filter(report => report.status === 'inProgress');
+      if (!running.length) return JSON.stringify(pendingThreads());
+      const waitSeconds = Math.max(0, Math.min(1800, Math.floor((deadlineMs - Date.now() - 5000) / 1000)));
+      return session.callTool('codex', 'codex_wait', { thread_ids: running.map(report => report.thread_id), mode: 'all', wait_seconds: waitSeconds }, deadlineMs, checkRoute);
     },
     async closeAll() {
       closed = true;
@@ -320,4 +384,5 @@ export function createMcpBridgeSession(bridgeCfg) {
       await Promise.allSettled(retiring);
     },
   };
+  return session;
 }

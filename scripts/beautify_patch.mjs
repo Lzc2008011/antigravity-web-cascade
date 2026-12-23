@@ -18,8 +18,17 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
-const DOCK_UI_REVISION = "m.state==='结果未知'";
-const DOCK_SERVER_REVISION = "state = '结果未知';";
+const DOCK_UI_REVISION = 'data-wc-act="magpie-toggle"';
+const DOCK_SERVER_REVISION = 'magpieRestartBufferMs';
+
+const DOCK_STATE_DECLS = [
+  ["let wcStudioCollapsed", "  let wcStudioCollapsed = (()=>{try{return localStorage.getItem('wc.studio.collapsed')!=='false'}catch{return true}})();"],
+  ["let wcWebCollapsed", "  let wcWebCollapsed = (()=>{try{return localStorage.getItem('wc.web.collapsed')!=='false'}catch{return true}})();"],
+  ["let wcMagpieConfirmation", "  let wcMagpieConfirmation = '';"],
+  ["let wcMagpieBusy", "  let wcMagpieBusy = false;"],
+];
+
+export const DOCK_COLLAPSED_STATE = DOCK_STATE_DECLS.map(([, line]) => line).join('\n');
 
 export const DEFAULT_HUB_DIR = resolve(
   process.env.USERPROFILE || homedir(),
@@ -140,6 +149,13 @@ export function inspectBeautifyFiles(hubDir = DEFAULT_HUB_DIR) {
     inj.includes('${wcMini}') &&
     inj.includes('data-wc-act="select-model"') &&
     inj.includes('data-wc-act="toggle-studio"') &&
+    inj.includes('data-wc-act="toggle-web"') &&
+    inj.includes('data-wc-act="magpie-toggle"') &&
+    inj.includes('wc-native-direct') &&
+    inj.includes('wcWebBody') &&
+    inj.includes('let wcWebCollapsed') &&
+    inj.includes('let wcMagpieConfirmation') &&
+    inj.includes('let wcMagpieBusy') &&
     inj.includes('data-wc-proxy-countdown') &&
     inj.includes(DOCK_UI_REVISION) &&
     !inj.includes('data-wc-act="reset-proxy"') &&
@@ -149,6 +165,11 @@ export function inspectBeautifyFiles(hubDir = DEFAULT_HUB_DIR) {
     /(?:const|function)\s+cascadeDockSnapshot\b/.test(srv) &&
     srv.includes('cascadeDockHandleInvoke(payload, () =>') &&
     srv.includes('cascadeSelectModel') &&
+    srv.includes('cascadeMagpieToggle') &&
+    srv.includes('cascadeSpawnSync') &&
+    srv.includes('magpieStatus(now)') &&
+    srv.includes('CloseMainWindow') &&
+    srv.includes('execPath') &&
     srv.includes(DOCK_SERVER_REVISION) &&
     !srv.includes('/api/cascade/reset-proxy');
   const allPatched = nativeUi && dockInjector && dockServer;
@@ -191,10 +212,59 @@ function patchInjectorNativeUi(source, nativeUiCode) {
   return { content: out, changed: true };
 }
 
+function ensureDockState(source) {
+  let out = source;
+  if (out.includes('  let wcStudioCollapsed = true;')) {
+    out = replaceOnce(
+      out,
+      '  let wcStudioCollapsed = true;',
+      DOCK_STATE_DECLS[0][1],
+      'injector.dock.collapsed-state-legacy',
+    );
+  }
+  const missing = DOCK_STATE_DECLS.filter(([token]) => !out.includes(token)).map(([, line]) => line);
+  if (!missing.length) return out;
+  if (out.includes('  let lastDockSig =')) {
+    return replaceOnce(
+      out,
+      '  let lastDockSig =',
+      `${missing.join('\n')}\n  let lastDockSig =`,
+      'injector.dock.state-upgrade',
+    );
+  }
+  if (out.includes('  let wcProxyTimer = 0;')) {
+    return replaceOnce(
+      out,
+      '  let wcProxyTimer = 0;',
+      `${missing.join('\n')}\n  let wcProxyTimer = 0;`,
+      'injector.dock.state-upgrade',
+    );
+  }
+  throw new Error('anchor mismatch [injector.dock.state-upgrade]: missing dock state anchor');
+}
+
+function renderDockStyle(dockStyle) {
+  return dockStyle
+    .replaceAll('WC_SUB', '${textSub}')
+    .replaceAll('WC_FG', "${dark ? '#71e3bd' : '#12654d'}")
+    .replaceAll('WC_FILL', "${dark ? 'rgba(60,190,145,.14)' : 'rgba(21,116,82,.085)'}")
+    .replaceAll('WC_WARN', "${dark ? '#f7c379' : '#9b570f'}");
+}
+
+function replaceDockStyle(source, css, label) {
+  const styleRe = /        \.dock \{ --wc-color:[\s\S]*?(?=        \.q-row \{ margin-top: 5px; \})/g;
+  const matches = [...source.matchAll(styleRe)];
+  if (matches.length !== 1) {
+    throw new Error(`anchor mismatch [${label}]: expected 1 match, found ${matches.length}`);
+  }
+  return source.replace(styleRe, () => `${css}\n        `);
+}
+
 function patchInjectorDock(source, dockUi, dockStyle, dockMarkup) {
   const hasRows = source.includes('${cascadeRows}');
   const hasMini = source.includes('${wcMini}');
   const hasV2 = source.includes('data-wc-act="select-model"') && source.includes('bindCascadeDockActions(shadow);');
+  const css = renderDockStyle(dockStyle);
   if (hasRows && hasMini) {
     if (!hasV2) {
       throw new Error('legacy dock patch detected in injector.mjs; restore the clean upstream baseline before applying v2');
@@ -205,10 +275,18 @@ function patchInjectorDock(source, dockUi, dockStyle, dockMarkup) {
     if (!source.includes('data-wc-proxy-countdown')) {
       throw new Error('older dock detected; restore the clean Beautify baseline before applying proxy cooldown controls');
     }
-    if (source.includes(DOCK_UI_REVISION) && !source.includes('data-wc-act="reset-proxy"')) {
+    const currentUi = source.includes(DOCK_UI_REVISION) &&
+      source.includes('data-wc-act="toggle-web"') &&
+      source.includes('wc-native-direct') &&
+      source.includes('let wcWebCollapsed') &&
+      source.includes('let wcMagpieConfirmation') &&
+      source.includes('let wcMagpieBusy');
+    if (currentUi && !source.includes('data-wc-act="reset-proxy"')) {
       return { content: source, changed: false };
     }
-    const withUi = replaceOnce(source,
+    let upgraded = ensureDockState(source);
+    upgraded = replaceDockStyle(upgraded, css, 'injector.dock.upgrade-css');
+    const withUi = replaceOnce(upgraded,
       /    const wc=telemetry\?\.cascadeDock\|\|\{\};[\s\S]*?(?=    const soonestReset = pickPrimaryReset\(quotas\);)/g,
       dockUi + '\n', 'injector.dock.upgrade-ui');
     return { content: replaceOnce(withUi,
@@ -219,7 +297,12 @@ function patchInjectorDock(source, dockUi, dockStyle, dockMarkup) {
     throw new Error('partial dock patch detected in injector.mjs');
   }
   // Keep the disclosure local to this runtime, outside the polling render.
-  let i = replaceOnce(source, '  let lastDockSig =', '  let wcStudioCollapsed = true;\n  let wcProxyTimer = 0;\n  let lastDockSig =', 'injector.dock.state');
+  let i = replaceOnce(
+    source,
+    '  let lastDockSig =',
+    `${DOCK_COLLAPSED_STATE}\n  let wcProxyTimer = 0;\n  let lastDockSig =`,
+    'injector.dock.state',
+  );
   const markEol = i.includes('pickPrimaryReset(quotas);\r\n    const resetCompact') ? '\r\n' : '\n';
   const mark = `    const soonestReset = pickPrimaryReset(quotas);${markEol}    const resetCompact`;
   i = replaceOnce(i, mark, `${dockUi}\n${mark}`, 'injector.dock.ui');
@@ -229,11 +312,6 @@ function patchInjectorDock(source, dockUi, dockStyle, dockMarkup) {
     ':${winSig}:${resetCompact}:${studioSummary}:${JSON.stringify(wc)}:${JSON.stringify(wc.routeState||{})}:${JSON.stringify(wc.probe||{})}',
     'injector.dock.sig',
   );
-  const css = dockStyle
-    .replaceAll('WC_SUB', '${textSub}')
-    .replaceAll('WC_FG', "${dark ? '#71e3bd' : '#12654d'}")
-    .replaceAll('WC_FILL', "${dark ? 'rgba(60,190,145,.14)' : 'rgba(21,116,82,.085)'}")
-    .replaceAll('WC_WARN', "${dark ? '#f7c379' : '#9b570f'}");
   i = replaceOnce(
     i,
     '        .q-row { margin-top: 5px; }',
@@ -297,27 +375,53 @@ function patchInjectorDock(source, dockUi, dockStyle, dockMarkup) {
   return { content: i, changed: true };
 }
 
+const DOCK_SERVER_IMPORTS = [
+  "import { spawn as cascadeSpawn, spawnSync as cascadeSpawnSync } from 'node:child_process';",
+  "import { existsSync as cascadeExistsSync, writeFileSync as cascadeWriteFileSync } from 'node:fs';",
+  "import { pathToFileURL as cascadeFileURL } from 'node:url';",
+];
+
+function addDockServerImports(source) {
+  const missing = DOCK_SERVER_IMPORTS.filter((line) => !source.includes(line));
+  return missing.length ? `${missing.join('\n')}\n${source}` : source;
+}
+
+function ensureCascadeImportHelper(source) {
+  const withImports = addDockServerImports(source);
+  if (withImports.includes('const cascadeImport =')) return withImports;
+  return replaceOnce(
+    withImports,
+    '// Cascade dock',
+    'const cascadeImport = (file) => import(cascadeFileURL(file).href);\n// Cascade dock',
+    'server.dock.import-helper',
+  );
+}
+
 function patchServerDock(source, dockSourceCode) {
   const hasSnapshotCall = source.includes('cascadeDock: await cascadeDockSnapshot(cleanCid),');
   const hasSnapshotFn = /(?:const|function)\s+cascadeDockSnapshot\b/.test(source);
   const hasIpc = source.includes('cascadeDockHandleInvoke(payload, () =>');
   const hasProxyApi = source.includes('/api/cascade/reset-proxy') && source.includes('cascadeResetProxy');
-  const moduleLoader = "import { pathToFileURL as cascadeFileURL } from 'node:url';\n";
   const dockRuntime = 'const cascadeImport = (file) => import(cascadeFileURL(file).href);\n' + dockSourceCode;
   if (hasSnapshotCall && hasSnapshotFn) {
     if (hasIpc && source.includes('probeLockedRoute') && !source.includes('/api/cascade/reset-proxy')) {
-      if (source.includes(DOCK_SERVER_REVISION)) return { content: source, changed: false };
-      return { content: replaceOnce(source,
+      if (source.includes(DOCK_SERVER_REVISION) &&
+          source.includes('CloseMainWindow') &&
+          source.includes('execPath') &&
+          DOCK_SERVER_IMPORTS.every((line) => source.includes(line))) {
+        return { content: source, changed: false };
+      }
+      return { content: replaceOnce(ensureCascadeImportHelper(source),
         /\/\/ Cascade dock P0-B: route changes are local and probes are explicit\.\r?\nconst cascadeDockRuntime = [\s\S]*?(?=function startSelfReloadWatcher\()/g,
         dockSourceCode + '\n', 'server.dock.refresh-runtime'), changed: true };
     }
     if (!hasIpc || !hasProxyApi) {
       throw new Error('unknown dock patch in server.mjs; restore the clean upstream baseline before applying P0-B');
     }
-    const runtime = replaceOnce(source,
+    const runtime = replaceOnce(ensureCascadeImportHelper(source),
       /\/\/ Cascade dock\. Read only local model, quota, route, and event caches\.\r?\nconst cascadeDockRuntime = [\s\S]*?(?=function startSelfReloadWatcher\()/g,
-      dockRuntime + '\n', 'server.dock.upgrade-runtime');
-    return { content: moduleLoader + replaceOnce(runtime,
+      dockSourceCode + '\n', 'server.dock.upgrade-runtime');
+    return { content: replaceOnce(runtime,
       "    app.api('/api/cascade/reset-proxy', async () => await cascadeDockRuntime.resetProxy(), 'POST');",
       '', 'server.dock.remove-reset-api'), changed: true };
   }
@@ -331,7 +435,7 @@ function patchServerDock(source, dockSourceCode) {
   if (!s.includes('openSync as cascadeOpen')) {
     s = "import { openSync as cascadeOpen, closeSync as cascadeClose, readSync as cascadeRead } from 'node:fs';\n" + s;
   }
-  s = moduleLoader + s;
+  s = addDockServerImports(s);
   s = replaceOnce(
     s,
     'function startSelfReloadWatcher(',
