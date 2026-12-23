@@ -1,8 +1,16 @@
 {
+  "version": 2,
   "mode": "auto",
   "provider": "web",
   "model": "gemini-4-neon",
   "search": true,
+  "default": {
+    "mode": "auto",
+    "provider": "web",
+    "model": "gemini-4-neon",
+    "search": true
+  },
+  "sessions": {},
   "revision": 0,
   "updatedAt": 0,
   "probe": {

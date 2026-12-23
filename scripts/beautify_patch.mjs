@@ -18,8 +18,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
-const DOCK_UI_REVISION = 'data-wc-act="magpie-toggle"';
-const DOCK_SERVER_REVISION = 'magpieRestartBufferMs';
+const DOCK_UI_REVISION = '未进入具体会话';
+const DOCK_SERVER_REVISION = 'cascadeSetDefault';
 
 const DOCK_STATE_DECLS = [
   ["let wcStudioCollapsed", "  let wcStudioCollapsed = (()=>{try{return localStorage.getItem('wc.studio.collapsed')!=='false'}catch{return true}})();"],
@@ -151,6 +151,9 @@ export function inspectBeautifyFiles(hubDir = DEFAULT_HUB_DIR) {
     inj.includes('data-wc-act="toggle-studio"') &&
     inj.includes('data-wc-act="toggle-web"') &&
     inj.includes('data-wc-act="magpie-toggle"') &&
+    inj.includes('data-wc-act="set-default"') &&
+    inj.includes('wc-set-default') &&
+    inj.includes('wc-scope') &&
     inj.includes('wc-native-direct') &&
     inj.includes('wcWebBody') &&
     inj.includes('let wcWebCollapsed') &&
@@ -165,6 +168,9 @@ export function inspectBeautifyFiles(hubDir = DEFAULT_HUB_DIR) {
     /(?:const|function)\s+cascadeDockSnapshot\b/.test(srv) &&
     srv.includes('cascadeDockHandleInvoke(payload, () =>') &&
     srv.includes('cascadeSelectModel') &&
+    srv.includes('cascadeSetDefault') &&
+    srv.includes('setAsDefault') &&
+    srv.includes('writeSessionRoute') &&
     srv.includes('cascadeMagpieToggle') &&
     srv.includes('cascadeSpawnSync') &&
     srv.includes('magpieStatus(now)') &&
@@ -277,6 +283,8 @@ function patchInjectorDock(source, dockUi, dockStyle, dockMarkup) {
     }
     const currentUi = source.includes(DOCK_UI_REVISION) &&
       source.includes('data-wc-act="toggle-web"') &&
+      source.includes('wc-set-default') &&
+      source.includes('wc-scope') &&
       source.includes('wc-native-direct') &&
       source.includes('let wcWebCollapsed') &&
       source.includes('let wcMagpieConfirmation') &&
@@ -408,6 +416,8 @@ function patchServerDock(source, dockSourceCode) {
       if (source.includes(DOCK_SERVER_REVISION) &&
           source.includes('CloseMainWindow') &&
           source.includes('execPath') &&
+          source.includes('writeSessionRoute') &&
+          source.includes('setAsDefault') &&
           DOCK_SERVER_IMPORTS.every((line) => source.includes(line))) {
         return { content: source, changed: false };
       }

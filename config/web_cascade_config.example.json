@@ -6,6 +6,7 @@
   "geminiWebAdminUrl": "http://127.0.0.1:8083",
   "quotasUrl": "http://127.0.0.1:3425/v1/magpie/quotas",
   "model": "group/neon-web-first",
+  "reasoningEffort": "high",
   "timeoutMs": 180000,
   "timeoutRetries": 0,
   "waitForSharedAdmission": true,

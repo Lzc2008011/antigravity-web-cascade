@@ -577,15 +577,41 @@ const cascadeDockRuntime = (() => {
     };
   }
 
-  async function changeRoute(changes, onTick, expectedRevision) {
-    const { IDLE_PROBE, readCascadeRoute, writeCascadeRoute } = await stateModule();
+  async function changeRoute(changes, onTick, expectedRevision, sessionId) {
+    const { IDLE_PROBE, readCascadeRoute, writeCascadeRoute, writeSessionRoute, routeViewForSession } = await stateModule();
     const current = readCascadeRoute(routePath);
     const revision = expectedRevision ?? current.revision;
     if (revision !== current.revision) return { ok: false, error: '路由已更新，请刷新后重试' };
-    const next = writeCascadeRoute(routePath, revision, { ...changes(current), probe: IDLE_PROBE });
+    const view = routeViewForSession(current, sessionId);
+    const sid = view.session?.id || '';
+    const spec = { mode: view.mode, provider: view.provider, model: view.model, search: view.search };
+    const next = sid
+      ? writeSessionRoute(routePath, revision, sid, { ...spec, ...changes(spec), probe: IDLE_PROBE }, Date.now())
+      : writeCascadeRoute(routePath, revision, { ...changes(spec), probe: IDLE_PROBE });
     if (!next) return { ok: false, error: '路由已更新，请刷新后重试' };
     onTick();
-    return { ok: true, route: next };
+    return { ok: true, route: routeViewForSession(next, sid) };
+  }
+
+  async function setAsDefault(onTick, expectedRevision, sessionId) {
+    const { IDLE_PROBE, readCascadeRoute, writeDefaultRoute, routeViewForSession, specEquals } = await stateModule();
+    const current = readCascadeRoute(routePath);
+    const revision = expectedRevision ?? current.revision;
+    if (revision !== current.revision) return { ok: false, error: '路由已更新，请刷新后重试' };
+    const view = routeViewForSession(current, sessionId);
+    if (specEquals(view, current.default)) {
+      return { ok: true, alreadyDefault: true, message: '已是默认', route: view };
+    }
+    const spec = { mode: view.mode, provider: view.provider, model: view.model, search: view.search };
+    const next = writeDefaultRoute(routePath, revision, { ...spec, probe: IDLE_PROBE }, Date.now());
+    if (!next) return { ok: false, error: '路由已更新，请刷新后重试' };
+    onTick();
+    return {
+      ok: true,
+      alreadyDefault: false,
+      message: '已设为默认，仅影响新会话',
+      route: routeViewForSession(next, view.session?.id || ''),
+    };
   }
 
   function resolveModelId(route) {
@@ -755,7 +781,8 @@ const cascadeDockRuntime = (() => {
   async function snapshot(cid) {
     let routeState;
     try {
-      routeState = await readRoute();
+      const { routeViewForSession } = await stateModule();
+      routeState = routeViewForSession(await readRoute(), cid);
     } catch {
       return { cid, enabled: false, routeError: '路由文件无法读取，接力已停止' };
     }
@@ -793,7 +820,7 @@ const cascadeDockRuntime = (() => {
                   ? '可用'
                   : '待刷新';
     return {
-      cid,
+      cid: routeState.session?.id || '',
       enabled,
       lastRoute: lastRoute || null,
       route: lastRoute || null,
@@ -820,41 +847,43 @@ const cascadeDockRuntime = (() => {
     };
   }
 
-  function selectModel(provider, model, onTick, expectedRevision) {
+  function selectModel(provider, model, onTick, expectedRevision, sessionId) {
     if (provider === 'native') {
-      return changeRoute(() => ({ mode: 'native', provider: 'native', model: '' }), onTick, expectedRevision);
+      return changeRoute(() => ({ mode: 'native', provider: 'native', model: '' }), onTick, expectedRevision, sessionId);
     }
     if (provider !== 'web' && provider !== 'studio') return { ok: false, error: '无效渠道' };
     const base = normalizeBaseModel(model);
     if (!/^[a-z0-9][a-z0-9._-]*$/i.test(base)) return { ok: false, error: '无效模型' };
-    return changeRoute(() => ({ mode: 'locked', provider, model: base }), onTick, expectedRevision);
+    return changeRoute(() => ({ mode: 'locked', provider, model: base }), onTick, expectedRevision, sessionId);
   }
 
-  function setAuto(onTick, expectedRevision) {
+  function setAuto(onTick, expectedRevision, sessionId) {
     return changeRoute(() => ({
       mode: 'auto', provider: 'web', model: 'gemini-4-neon', search: true,
-    }), onTick, expectedRevision);
+    }), onTick, expectedRevision, sessionId);
   }
 
-  function toggleSearch(onTick, expectedRevision) {
-    return changeRoute((current) => ({ search: !current.search }), onTick, expectedRevision);
+  function toggleSearch(onTick, expectedRevision, sessionId) {
+    return changeRoute((current) => ({ search: !current.search }), onTick, expectedRevision, sessionId);
   }
 
-  async function forceProbe(onTick, expectedRevision) {
-    const { readCascadeRoute, writeCascadeRoute } = await stateModule();
+  async function forceProbe(onTick, expectedRevision, sessionId) {
+    const { readCascadeRoute, writeCascadeRoute, routeViewForSession } = await stateModule();
     const current = readCascadeRoute(routePath);
     if (expectedRevision !== undefined && current.revision !== expectedRevision) {
       return { ok: false, error: '路由已更新，请刷新后重试' };
     }
-    if (current.mode !== 'locked') return { ok: false, error: '请先锁定需要测连的模型' };
+    const view = routeViewForSession(current, sessionId);
+    const sid = view.session?.id || '';
+    if (view.mode !== 'locked') return { ok: false, error: '请先锁定需要测连的模型' };
     const at = Date.now();
-    if (current.probe.status === 'cooldown' && current.probe.until > at) {
-      return { ok: false, error: current.probe.message || '锁定路由仍在冷却中' };
+    if (view.probe.status === 'cooldown' && view.probe.until > at) {
+      return { ok: false, error: view.probe.message || '锁定路由仍在冷却中' };
     }
-    if (current.probe.status === 'probing' && at - current.probe.at < 35_000) {
+    if (view.probe.status === 'probing' && at - view.probe.at < 35_000) {
       return { ok: false, error: '已有测连正在进行' };
     }
-    const modelId = resolveModelId(current);
+    const modelId = resolveModelId(view);
     const pending = writeCascadeRoute(routePath, current.revision, {
       probe: { status: 'probing', modelId, message: '测连中…', at, until: 0 },
     }, at, current.probe);
@@ -863,7 +892,10 @@ const cascadeDockRuntime = (() => {
     let result;
     try {
       const { probeLockedRoute } = await cascadeImport(join(scripts, 'web_cascade_hook.mjs'));
-      result = await probeLockedRoute({ configRoot, routePath, expectedRevision: pending.revision });
+      result = await probeLockedRoute({
+        configRoot, routePath, expectedRevision: pending.revision,
+        ...(sid ? { sessionId: sid } : {}),
+      });
     } catch {
       result = { status: 'unknown', message: '测连结果未知', until: 0 };
     }
@@ -876,7 +908,7 @@ const cascadeDockRuntime = (() => {
   }
 
   return {
-    snapshot, selectModel, setAuto, toggleSearch, forceProbe, refreshModels, readRoute,
+    snapshot, selectModel, setAuto, setAsDefault, toggleSearch, forceProbe, refreshModels, readRoute,
     proxyStatus, magpieStatus, toggleMagpie,
   };
 })();
@@ -885,10 +917,11 @@ const cascadeDockSnapshot = (cid) => cascadeDockRuntime.snapshot(cid);
 
 function cascadeDockHandleInvoke(payload = {}, onTick = () => {}) {
   const actions = {
-    cascadeSelectModel: () => cascadeDockRuntime.selectModel(payload.provider, payload.model, onTick, payload.revision),
-    cascadeSetAuto: () => cascadeDockRuntime.setAuto(onTick, payload.revision),
-    cascadeToggleSearch: () => cascadeDockRuntime.toggleSearch(onTick, payload.revision),
-    cascadeProbe: () => cascadeDockRuntime.forceProbe(onTick, payload.revision),
+    cascadeSelectModel: () => cascadeDockRuntime.selectModel(payload.provider, payload.model, onTick, payload.revision, payload.cid),
+    cascadeSetAuto: () => cascadeDockRuntime.setAuto(onTick, payload.revision, payload.cid),
+    cascadeToggleSearch: () => cascadeDockRuntime.toggleSearch(onTick, payload.revision, payload.cid),
+    cascadeSetDefault: () => cascadeDockRuntime.setAsDefault(onTick, payload.revision, payload.cid),
+    cascadeProbe: () => cascadeDockRuntime.forceProbe(onTick, payload.revision, payload.cid),
     cascadeMagpieToggle: () => cascadeDockRuntime.toggleMagpie(payload),
   };
   if (!Object.hasOwn(actions, payload.action)) return null;

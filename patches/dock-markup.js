@@ -66,11 +66,12 @@
         '<div class="q-bar wc-model-bar"><i style="width:'+(model.state==='可用'?'100':'0')+'%"></i></div></button>';
     }).join('');
     const studioUsage='<div class="wc-usage">今日 '+escHtml(studio.usage||'—')+(studio.usage?' tokens':'用量未返回')+'</div>';
+    const setDefaultBtn='<button type="button" class="wc-act wc-set-default'+(routeIsDefault?' on':'')+'" data-wc-act="set-default"'+(routeIsDefault?' disabled aria-disabled="true" title="当前选择已是全局默认"':' title="把当前会话选择设为全局默认，仅影响新会话"')+'>'+(routeIsDefault?'已是默认':'设为默认')+'</button>';
     const routeActions=routeMode==='locked'
-      ?'<div class="wc-route-acts"><button type="button" class="wc-act" data-wc-act="probe"'+(probe.status==='probing'&&Date.now()-probe.at<35000?' disabled':'')+'>测连</button><button type="button" class="wc-act" data-wc-act="auto">自动</button><button type="button" class="wc-act wc-native-direct" data-wc-act="select-model" data-wc-provider="native" aria-pressed="false">原生直通</button></div>'
+      ?'<div class="wc-route-acts"><button type="button" class="wc-act" data-wc-act="probe"'+(probe.status==='probing'&&Date.now()-probe.at<35000?' disabled':'')+'>测连</button><button type="button" class="wc-act" data-wc-act="auto">自动</button><button type="button" class="wc-act wc-native-direct" data-wc-act="select-model" data-wc-provider="native" aria-pressed="false">原生直通</button>'+setDefaultBtn+'</div>'
       :lockedNative
-        ?'<div class="wc-route-acts"><button type="button" class="wc-act" data-wc-act="auto">自动</button><button type="button" class="wc-act wc-native-direct on" data-wc-act="select-model" data-wc-provider="native" aria-pressed="true">原生直通</button></div>'
-        :'<div class="wc-route-acts"><button type="button" class="wc-act on" data-wc-act="auto" aria-pressed="true">自动</button><button type="button" class="wc-act wc-native-direct" data-wc-act="select-model" data-wc-provider="native" aria-pressed="false">原生直通</button></div>';
+        ?'<div class="wc-route-acts"><button type="button" class="wc-act" data-wc-act="auto">自动</button><button type="button" class="wc-act wc-native-direct on" data-wc-act="select-model" data-wc-provider="native" aria-pressed="true">原生直通</button>'+setDefaultBtn+'</div>'
+        :'<div class="wc-route-acts"><button type="button" class="wc-act on" data-wc-act="auto" aria-pressed="true">自动</button><button type="button" class="wc-act wc-native-direct" data-wc-act="select-model" data-wc-provider="native" aria-pressed="false">原生直通</button>'+setDefaultBtn+'</div>';
     let probeMessage='';
     if(probeAlert){
       const reset=probe.status==='cooldown'&&probe.until?' · '+fmtDockReset(new Date(probe.until).toISOString()):'';
@@ -90,7 +91,7 @@
       '<button type="button" class="hd-left wc-web-toggle" data-wc-act="toggle-web" aria-controls="wcWebBody" aria-expanded="'+!wcWebCollapsed+'" title="点击展开或收起 Gemini Web · '+escHtml(webSummary)+'">'+
       '<span>Gemini Web</span><span class="wc-summary"> · '+escHtml(webSummary)+'</span></button></div>';
     const cascadeRows=
-      '<div class="wc-route" title="'+routeTitle+'"><div class="wc-route-main"><span>'+routeModeLabel+'</span><strong>'+escHtml(routeName)+'</strong></div>'+routeActions+'</div>'+
+      '<div class="wc-route" title="'+routeTitle+'"><div class="wc-route-main"><span>'+routeModeLabel+'</span><strong>'+escHtml(routeName)+'</strong>'+(scopeLabel?'<span class="wc-scope">'+escHtml(scopeLabel)+'</span>':'')+'</div>'+routeActions+'</div>'+
       probeMessage+
       magpieControl+
       webHeader+

@@ -3,6 +3,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   statSync,
@@ -10,8 +11,14 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import * as cascadeState from '../src/cascade_state.mjs';
-import { DOCK_COLLAPSED_STATE, inspectBeautifyFiles } from '../scripts/beautify_patch.mjs';
+import {
+  applyBeautifyPatch,
+  DOCK_COLLAPSED_STATE,
+  inspectBeautifyFiles,
+  resolveDefaultPatchDir,
+} from '../scripts/beautify_patch.mjs';
 
 const lockedRoute = {
   mode: 'locked',
@@ -108,6 +115,7 @@ function extractBindActions(ui, initial = {}) {
     'showToast',
     'routeError',
     'routeState',
+    'wc',
     'localStorage',
     `let wcStudioCollapsed=${initial.studio ?? true};
      let wcWebCollapsed=${initial.web ?? true};
@@ -125,6 +133,7 @@ function extractBindActions(ui, initial = {}) {
     initial.showToast || (() => {}),
     initial.routeError || '',
     initial.routeState || { revision: 0 },
+    initial.wc || {},
     initial.localStorage || { setItem() {} },
   );
 }
@@ -168,7 +177,7 @@ function renderDockUi(telemetry, initial = {}) {
      return {
        webSummary, studioSummary, magpieStatus, magpieActionLabel,
        magpieConfirmLabel, magpieBlocked, magpieHint, magpieModel,
-       routeModeLabel, wcMini
+       routeModeLabel, wcMini, scopeLabel, routeTitle, routeName
      };`,
   );
   return factory(
@@ -190,6 +199,10 @@ async function testWebCollapseAndNativeSelection() {
   assert.match(markup, /data-wc-provider="native"/);
   assert.match(markup, /wc-native-direct on/);
   assert.match(markup, /aria-pressed="true">原生直通/);
+  assert.match(markup, /data-wc-act="set-default"/);
+  assert.match(markup, /wc-set-default/);
+  assert.match(markup, /已是默认/);
+  assert.match(markup, /wc-scope/);
 
   const stored = new Map([['wc.web.collapsed', 'false'], ['wc.studio.collapsed', 'true']]);
   const initialized = new Function(
@@ -268,9 +281,10 @@ async function testWebCollapseAndNativeSelection() {
       'utf8',
     ));
     assert.equal(persisted.revision, 1);
-    assert.equal(persisted.mode, 'native');
-    assert.equal(persisted.provider, 'native');
-    assert.equal(persisted.model, '');
+    assert.equal(persisted.version, 2);
+    assert.equal(persisted.default.mode, 'native');
+    assert.equal(persisted.default.provider, 'native');
+    assert.equal(persisted.default.model, '');
 
     const backToWeb = await runtime.selectModel('web', 'gemini-4-neon', () => {}, persisted.revision);
     assert.equal(backToWeb.ok, true);
@@ -662,6 +676,11 @@ function testPatchMarkers() {
       'data-wc-act="toggle-studio"',
       'data-wc-act="toggle-web"',
       'data-wc-act="magpie-toggle"',
+      'data-wc-act="set-default"',
+      'wc-set-default',
+      'wc-scope',
+      '未进入具体会话',
+      'scopeLabel',
       'wc-native-direct',
       'wcWebBody',
       'let wcWebCollapsed',
@@ -676,6 +695,9 @@ function testPatchMarkers() {
       'function cascadeDockSnapshot() {}',
       'cascadeDockHandleInvoke(payload, () =>',
       'cascadeSelectModel',
+      'cascadeSetDefault',
+      'setAsDefault',
+      'writeSessionRoute',
       'cascadeMagpieToggle',
       'cascadeSpawnSync',
       'magpieStatus(now)',
@@ -727,16 +749,88 @@ function testPatchMarkers() {
   }
 }
 
+function testPatchUpgradeAnchors() {
+  const hub = makeTempRoot('web-cascade-beautify-upgrade-');
+  const backupRoot = makeTempRoot('web-cascade-beautify-backup-');
+  try {
+    const injector = [
+      'const disposeCascade = (()=>{ });',
+      'disposeCascade();',
+      'const upstream = `',
+      "  let wcStudioCollapsed = (()=>{try{return localStorage.getItem('wc.studio.collapsed')!=='false'}catch{return true}})();",
+      "  let wcWebCollapsed = (()=>{try{return localStorage.getItem('wc.web.collapsed')!=='false'}catch{return true}})();",
+      "  let wcMagpieConfirmation = '';",
+      '  let wcMagpieBusy = false;',
+      '  const oldDock = ${cascadeRows} ${wcMini} data-wc-act="select-model" data-wc-act="toggle-studio" data-wc-proxy-countdown;',
+      '  bindCascadeDockActions(shadow);',
+      '        .dock { --wc-color: red; }',
+      '        .q-row { margin-top: 5px; }',
+      '    const wc=telemetry?.cascadeDock||{};',
+      '    const oldUi=1;',
+      '    const soonestReset = pickPrimaryReset(quotas);',
+      '    const wcProxyRemainingSec=(proxyStatus,now=Date.now())=>{',
+      '    const oldMarkup=1;',
+      '    shadow.innerHTML = false;',
+      '`;',
+    ].join('\n');
+    const server = [
+      "import { spawn as cascadeSpawn, spawnSync as cascadeSpawnSync } from 'node:child_process';",
+      "import { existsSync as cascadeExistsSync, writeFileSync as cascadeWriteFileSync } from 'node:fs';",
+      "import { pathToFileURL as cascadeFileURL } from 'node:url';",
+      'const payload = { cascadeDock: await cascadeDockSnapshot(cleanCid), };',
+      'cascadeDockHandleInvoke(payload, () => {});',
+      'cascadeSelectModel;',
+      'probeLockedRoute;',
+      '// Cascade dock P0-B: route changes are local and probes are explicit.',
+      'const cascadeDockRuntime = (() => {})();',
+      'const cascadeDockSnapshot = (cid) => cascadeDockRuntime.snapshot(cid);',
+      'function startSelfReloadWatcher() {}',
+      'CloseMainWindow;',
+      'execPath;',
+    ].join('\n');
+    writeFileSync(join(hub, 'injector.mjs'), injector);
+    writeFileSync(join(hub, 'server.mjs'), server);
+    assert.equal(inspectBeautifyFiles(hub).status, 'needs_patch');
+
+    const dry = applyBeautifyPatch({
+      hubDir: hub,
+      patchDir: resolveDefaultPatchDir(),
+      backupRoot,
+      dryRun: true,
+    });
+    assert.equal(dry.status, 'would_patch', dry.reason);
+    assert.deepEqual(dry.files.sort(), ['injector.mjs', 'server.mjs']);
+
+    const applied = applyBeautifyPatch({
+      hubDir: hub,
+      patchDir: resolveDefaultPatchDir(),
+      backupRoot,
+    });
+    assert.equal(applied.status, 'patched', applied.reason);
+    const inspected = inspectBeautifyFiles(hub);
+    assert.equal(inspected.status, 'already_patched');
+    const upgradedInjector = readFileSync(join(hub, 'injector.mjs'), 'utf8');
+    assert.match(upgradedInjector, /data-wc-act="set-default"/);
+    assert.match(upgradedInjector, /wc-scope/);
+    const upgradedServer = readFileSync(join(hub, 'server.mjs'), 'utf8');
+    assert.match(upgradedServer, /cascadeSetDefault/);
+    assert.match(upgradedServer, /writeSessionRoute/);
+    console.log('PASS Beautify patcher upgrades an older dock to session routing using verified anchors');
+  } finally {
+    rmSync(hub, { recursive: true, force: true });
+    rmSync(backupRoot, { recursive: true, force: true });
+  }
+}
+
 function testUtf8PatchSources() {
-  const files = [
-    'patches/dock-source.js',
-    'patches/dock-markup.js',
-    'patches/dock-ui.js',
-    'patches/dock-style.css',
-    'patches/native-ui.js',
-    'scripts/beautify_patch.mjs',
-    'tests/beautify_feature_tests.mjs',
-  ];
+  const files = [];
+  for (const dir of ['src', 'patches', 'scripts', 'tests', 'config']) {
+    for (const entry of readdirSync(new URL(`../${dir}/`, import.meta.url), { withFileTypes: true })) {
+      if (entry.isFile() && /\.(?:mjs|js|css|json)$/i.test(entry.name)) {
+        files.push(`${dir}/${entry.name}`);
+      }
+    }
+  }
   for (const relative of files) {
     const bytes = readFileSync(new URL(`../${relative}`, import.meta.url));
     assert.equal(
@@ -748,7 +842,230 @@ function testUtf8PatchSources() {
     assert.equal(text.includes('\uFFFD'), false, `${relative} contains invalid UTF-8 replacement characters`);
     assert.ok(Buffer.from(text, 'utf8').equals(bytes), `${relative} must be clean UTF-8`);
   }
-  console.log('PASS Beautify patch sources are clean UTF-8 without BOM or replacement characters');
+  console.log(`PASS all ${files.length} source files are clean UTF-8 without BOM or replacement characters`);
+}
+
+async function testSessionRoutingAndLegacyCompat() {
+  const root = makeTempRoot('web-cascade-sessions-');
+  try {
+    const scripts = join(root, '.gemini', 'config', 'scripts');
+    mkdirSync(scripts, { recursive: true });
+    const routePath = join(scripts, 'cascade-route.json');
+    const flat = {
+      mode: 'locked', provider: 'web', model: 'gemini-4-neon', search: false,
+      revision: 3, updatedAt: 123, probe: { ...cascadeState.IDLE_PROBE },
+    };
+    writeFileSync(routePath, JSON.stringify(flat));
+
+    const read = cascadeState.readCascadeRoute(routePath);
+    assert.equal(read.version, 2);
+    assert.equal(read.mode, 'locked');
+    assert.equal(read.default.model, 'gemini-4-neon');
+    assert.equal(read.search, false);
+    assert.deepEqual(read.sessions, {});
+    const inherited = cascadeState.resolveSessionRoute(read, 'conv-a');
+    assert.equal(inherited.bound, false);
+    assert.equal(inherited.source, 'default');
+    assert.equal(inherited.spec.model, 'gemini-4-neon');
+
+    const runtime = loadDockRuntime(root);
+    const snap0 = await runtime.snapshot('conv-a');
+    assert.equal(snap0.cid, 'conv-a');
+    assert.equal(snap0.routeState.model, 'gemini-4-neon');
+    assert.equal(snap0.routeState.session.bound, false);
+    assert.equal(snap0.routeState.session.source, 'default');
+    assert.equal(snap0.routeState.isDefault, true);
+
+    const selected = await runtime.selectModel('web', 'gemini-4-hydrogen', () => {}, snap0.routeState.revision, 'conv-a');
+    assert.equal(selected.ok, true);
+    assert.equal(selected.route.model, 'gemini-4-hydrogen');
+    let persisted = JSON.parse(readFileSync(routePath, 'utf8'));
+    assert.equal(persisted.version, 2);
+    assert.equal(persisted.default.model, 'gemini-4-neon');
+    assert.equal(persisted.mode, 'locked');
+    assert.equal(persisted.provider, 'web');
+    assert.equal(persisted.model, 'gemini-4-neon');
+    assert.equal(persisted.search, false);
+    assert.equal(persisted.sessions['conv-a'].model, 'gemini-4-hydrogen');
+    const snapA = await runtime.snapshot('conv-a');
+    assert.equal(snapA.routeState.model, 'gemini-4-hydrogen');
+    assert.equal(snapA.routeState.session.bound, true);
+    assert.equal(snapA.routeState.session.source, 'session');
+    assert.equal(snapA.routeState.isDefault, false);
+    assert.equal(snapA.routeState.search, false);
+
+    const selB = await runtime.selectModel('web', 'gemini-4-neon', () => {}, persisted.revision, 'conv-b');
+    assert.equal(selB.ok, true);
+    const beforeDefault = await runtime.snapshot('conv-a');
+    const setDefault = await runtime.setAsDefault(() => {}, beforeDefault.routeState.revision, 'conv-a');
+    assert.equal(setDefault.ok, true);
+    assert.equal(setDefault.alreadyDefault, false);
+    persisted = JSON.parse(readFileSync(routePath, 'utf8'));
+    assert.equal(persisted.default.model, 'gemini-4-hydrogen');
+    assert.equal(persisted.mode, 'locked');
+    assert.equal(persisted.provider, 'web');
+    assert.equal(persisted.model, 'gemini-4-hydrogen');
+    assert.equal(persisted.sessions['conv-a'].model, 'gemini-4-hydrogen');
+    assert.equal(persisted.sessions['conv-b'].model, 'gemini-4-neon');
+
+    const snapC = await runtime.snapshot('conv-c');
+    assert.equal(snapC.routeState.model, 'gemini-4-hydrogen');
+    assert.equal(snapC.routeState.session.bound, false);
+    assert.equal(snapC.routeState.isDefault, true);
+    const again = await runtime.setAsDefault(() => {}, snapC.routeState.revision, 'conv-c');
+    assert.equal(again.ok, true);
+    assert.equal(again.alreadyDefault, true);
+    const snapB = await runtime.snapshot('conv-b');
+    assert.equal(snapB.routeState.model, 'gemini-4-neon');
+    assert.equal(snapB.routeState.session.bound, true);
+    const snapA2 = await runtime.snapshot('conv-a');
+    assert.equal(snapA2.routeState.model, 'gemini-4-hydrogen');
+    assert.equal(snapA2.routeState.session.bound, true);
+
+    for (let i = 0; i < 220; i++) {
+      cascadeState.prepareSessionRoute(routePath, 'bulk-' + i, 1_800_000_000_000 + i * 1000);
+    }
+    persisted = JSON.parse(readFileSync(routePath, 'utf8'));
+    assert.equal(Object.keys(persisted.sessions).length, cascadeState.MAX_ROUTE_SESSIONS);
+    assert.equal(persisted.sessions['bulk-219'].model, 'gemini-4-hydrogen');
+    assert.equal(persisted.sessions['bulk-0'], undefined);
+    assert.equal(persisted.sessions['conv-b'], undefined);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+
+  const boundUi = renderDockUi({
+    cascadeDock: {
+      cid: 'conv-ui',
+      enabled: true,
+      routeState: {
+        mode: 'locked', provider: 'web', model: 'gemini-4-hydrogen', search: true, revision: 5,
+        session: { id: 'conv-ui', bound: true, source: 'session', isDefault: false },
+        default: { mode: 'locked', provider: 'web', model: 'gemini-4-neon', search: true },
+        isDefault: false,
+      },
+      web: {
+        slots: [],
+        models: [
+          { id: 'gemini-4-neon', label: 'Neon' },
+          { id: 'gemini-4-hydrogen', label: 'Hydrogen' },
+        ],
+      },
+      studio: { models: [] },
+      magpie: {
+        state: 'disconnected', action: 'reconnect', savedModel: 'm', reconnectModel: 'm',
+        connected: false, inflight: false, error: '',
+      },
+    },
+  });
+  assert.equal(boundUi.scopeLabel, '独立绑定');
+  assert.match(boundUi.routeTitle, /全局默认：Web · Neon/);
+
+  const inheritedUi = renderDockUi({
+    cascadeDock: {
+      cid: 'conv-new',
+      enabled: true,
+      routeState: {
+        mode: 'locked', provider: 'web', model: 'gemini-4-neon', search: true, revision: 5,
+        session: { id: 'conv-new', bound: false, source: 'default', isDefault: true },
+        default: { mode: 'locked', provider: 'web', model: 'gemini-4-neon', search: true },
+        isDefault: true,
+      },
+      web: { slots: [], models: [{ id: 'gemini-4-neon', label: 'Neon' }] },
+      studio: { models: [] },
+      magpie: {
+        state: 'disconnected', action: 'reconnect', savedModel: 'm', reconnectModel: 'm',
+        connected: false, inflight: false, error: '',
+      },
+    },
+  });
+  assert.equal(inheritedUi.scopeLabel, '继承默认');
+
+  const noSessionUi = renderDockUi({
+    cascadeDock: {
+      cid: '',
+      enabled: true,
+      routeState: {
+        mode: 'auto', provider: 'web', model: 'gemini-4-neon', search: true, revision: 5,
+        session: { id: '', bound: false, source: 'default', isDefault: true },
+        default: { mode: 'auto', provider: 'web', model: 'gemini-4-neon', search: true },
+        isDefault: true,
+      },
+      web: { slots: [], models: [{ id: 'gemini-4-neon', label: 'Neon' }] },
+      studio: { models: [] },
+      magpie: {
+        state: 'disconnected', action: 'reconnect', savedModel: 'm', reconnectModel: 'm',
+        connected: false, inflight: false, error: '',
+      },
+    },
+  });
+  assert.equal(noSessionUi.scopeLabel, '全局默认');
+  assert.match(noSessionUi.routeTitle, /未进入具体会话：模型操作将更新全局默认/);
+
+  const calls = [];
+  const toasts = [];
+  const setDefaultButton = fakeElement({ 'data-wc-act': 'set-default' });
+  const actions = extractBindActions(dockUiSource(), {
+    wc: { cid: 'conv-ui' },
+    routeState: { revision: 5 },
+    invokeSidecarAsync(payload) {
+      calls.push(payload);
+      return Promise.resolve({ ok: true, alreadyDefault: true, message: '已是默认' });
+    },
+    showToast(message) {
+      toasts.push(message);
+    },
+  });
+  actions.bindCascadeDockActions(fakeRoot([setDefaultButton]));
+  setDefaultButton.onclick({ stopPropagation() {} });
+  await Promise.resolve();
+  assert.deepEqual(calls, [{
+    action: 'cascadeSetDefault',
+    revision: 5,
+    cid: 'conv-ui',
+    provider: null,
+    model: undefined,
+  }]);
+  assert.deepEqual(toasts, ['已是默认']);
+
+  const noSessionCalls = [];
+  const noSessionToasts = [];
+  const modelButton = fakeElement({
+    'data-wc-act': 'select-model',
+    'data-wc-provider': 'web',
+    'data-wc-model': 'gemini-4-hydrogen',
+  });
+  const noSessionActions = extractBindActions(dockUiSource(), {
+    wc: {},
+    routeState: { revision: 7 },
+    invokeSidecarAsync(payload) {
+      noSessionCalls.push(payload);
+      return Promise.resolve({ ok: true });
+    },
+    showToast(message) {
+      noSessionToasts.push(message);
+    },
+  });
+  noSessionActions.bindCascadeDockActions(fakeRoot([modelButton]));
+  modelButton.onclick({ stopPropagation() {} });
+  await Promise.resolve();
+  assert.equal(Object.hasOwn(noSessionCalls[0], 'cid'), false);
+  assert.equal(noSessionCalls[0].action, 'cascadeSelectModel');
+  assert.deepEqual(noSessionToasts, ['当前未进入具体会话，已更新全局默认']);
+
+  const disabledButton = fakeElement({ 'data-wc-act': 'set-default' }, { disabled: true });
+  const disabledCalls = [];
+  const disabledActions = extractBindActions(dockUiSource(), {
+    wc: { cid: 'conv-ui' },
+    invokeSidecarAsync(payload) {
+      disabledCalls.push(payload);
+      return Promise.resolve({ ok: true });
+    },
+  });
+  disabledActions.bindCascadeDockActions(fakeRoot([disabledButton]));
+  disabledButton.onclick({ stopPropagation() {} });
+  assert.equal(disabledCalls.length, 0);
+  console.log('PASS session routing: legacy flat inheritance, per-session binding, set-default, UI scope and LRU pruning');
 }
 
 export async function runBeautifyFeatureTests() {
@@ -756,5 +1073,11 @@ export async function runBeautifyFeatureTests() {
   testAppliedJsonAndExecutableDiscovery();
   testMagpieToggle();
   testPatchMarkers();
+  testPatchUpgradeAnchors();
   testUtf8PatchSources();
+  await testSessionRoutingAndLegacyCompat();
+}
+
+if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
+  await runBeautifyFeatureTests();
 }

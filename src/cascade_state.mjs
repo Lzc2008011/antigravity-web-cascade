@@ -30,6 +30,8 @@ const EMPTY_COOLDOWN = Object.freeze({ failures: 0, until: 0, reason: '' });
 const PROVIDERS = ['web', 'studio'];
 export const PROVIDER_CONCURRENCY = Object.freeze({ web: 1, studio: 2 });
 const MAX_ADMISSION_LEASES = 8;
+export const MAX_ROUTE_SESSIONS = 200;
+const MAX_SESSION_ID_LENGTH = 200;
 
 export function isAccountFailure(reason) {
   return reason === 'auth' || reason === 'security_challenge';
@@ -136,30 +138,148 @@ function normalizeProbe(raw) {
   };
 }
 
-function validateRoute(route) {
-  if (!isPlainObject(route)) throw new Error('route must be an object');
-  if (!['auto', 'locked', 'native'].includes(route.mode)) throw new Error('invalid route mode');
-  if (!['web', 'studio', 'native'].includes(route.provider)) throw new Error('invalid route provider');
-  if (route.mode === 'native' && route.provider !== 'native') throw new Error('native mode requires native provider');
-  if (route.provider === 'native' && route.mode !== 'native') throw new Error('native provider requires native mode');
-  if (route.mode === 'locked' && (typeof route.model !== 'string' || !route.model.trim())) {
+export function normalizeSessionId(value) {
+  if (typeof value !== 'string') return '';
+  const id = value.trim();
+  if (!id || id.length > MAX_SESSION_ID_LENGTH || /[\r\n\0]/.test(id)) return '';
+  return id;
+}
+
+function normalizeRouteSpec(raw, fallback) {
+  if (!isPlainObject(raw)) throw new Error('route must be an object');
+  const base = isPlainObject(fallback) ? fallback : {};
+  const mode = raw.mode === undefined ? base.mode : raw.mode;
+  const provider = raw.provider === undefined ? base.provider : raw.provider;
+  const model = raw.model === undefined ? (base.model ?? '') : raw.model;
+  const search = raw.search === undefined ? base.search : raw.search;
+  if (!['auto', 'locked', 'native'].includes(mode)) throw new Error('invalid route mode');
+  if (!['web', 'studio', 'native'].includes(provider)) throw new Error('invalid route provider');
+  if (mode === 'native' && provider !== 'native') throw new Error('native mode requires native provider');
+  if (provider === 'native' && mode !== 'native') throw new Error('native provider requires native mode');
+  if (mode === 'locked' && (typeof model !== 'string' || !model.trim())) {
     throw new Error('locked route requires a model');
   }
-  if (route.model !== undefined && typeof route.model !== 'string') throw new Error('route model must be a string');
-  if (route.search !== undefined && typeof route.search !== 'boolean') throw new Error('route search must be boolean');
-  const revision = route.revision === undefined ? 0 : route.revision;
-  if (!Number.isSafeInteger(revision) || revision < 0) throw new Error('invalid route revision');
+  if (model !== undefined && typeof model !== 'string') throw new Error('route model must be a string');
+  if (search !== undefined && typeof search !== 'boolean') throw new Error('route search must be boolean');
   return {
-    ...route,
+    mode,
+    provider,
+    model: typeof model === 'string' ? model.trim() : '',
+    search: search !== false,
+  };
+}
+
+function normalizeSessionRecord(raw) {
+  if (!isPlainObject(raw)) throw new Error('invalid route session');
+  const updatedAt = Number.isFinite(Number(raw.updatedAt)) && Number(raw.updatedAt) >= 0
+    ? Number(raw.updatedAt) : 0;
+  return { ...normalizeRouteSpec(raw), updatedAt };
+}
+
+function normalizeRoute(raw) {
+  if (!isPlainObject(raw)) throw new Error('route must be an object');
+  const revision = raw.revision === undefined ? 0 : raw.revision;
+  if (!Number.isSafeInteger(revision) || revision < 0) throw new Error('invalid route revision');
+  const structured = isPlainObject(raw.default) || raw.version === 2 ||
+    (raw.sessions !== undefined && isPlainObject(raw.sessions));
+  let defaultSpec;
+  const sessions = {};
+  if (structured) {
+    if (!isPlainObject(raw.default)) throw new Error('invalid default route');
+    defaultSpec = normalizeRouteSpec(raw.default);
+    const rawSessions = raw.sessions === undefined ? {} : raw.sessions;
+    if (!isPlainObject(rawSessions)) throw new Error('invalid route sessions');
+    const entries = Object.entries(rawSessions);
+    if (entries.length > 2000) throw new Error('too many route sessions');
+    for (const [key, value] of entries) {
+      const id = normalizeSessionId(key);
+      if (!id || id !== key) throw new Error('invalid route session id');
+      sessions[key] = normalizeSessionRecord(value);
+    }
+  } else {
+    defaultSpec = normalizeRouteSpec(raw);
+  }
+  return {
+    version: 2,
+    ...defaultSpec,
+    default: defaultSpec,
+    sessions: pruneSessions(sessions),
     revision,
-    search: route.search !== false,
-    probe: normalizeProbe(route.probe),
+    updatedAt: Number.isFinite(Number(raw.updatedAt)) ? Number(raw.updatedAt) : 0,
+    probe: normalizeProbe(raw.probe),
+  };
+}
+
+function serializeRoute(route) {
+  return {
+    version: 2,
+    ...route.default,
+    default: route.default,
+    sessions: route.sessions,
+    revision: route.revision,
+    updatedAt: route.updatedAt,
+    probe: route.probe,
+  };
+}
+
+function pruneSessions(sessions, keepId) {
+  const entries = Object.entries(sessions);
+  if (entries.length <= MAX_ROUTE_SESSIONS) return sessions;
+  entries.sort((left, right) => {
+    if (left[0] === keepId) return -1;
+    if (right[0] === keepId) return 1;
+    return (Number(right[1]?.updatedAt) || 0) - (Number(left[1]?.updatedAt) || 0);
+  });
+  return Object.fromEntries(entries.slice(0, MAX_ROUTE_SESSIONS));
+}
+
+export function specEquals(left, right) {
+  if (!isPlainObject(left) || !isPlainObject(right)) return false;
+  return left.mode === right.mode &&
+    left.provider === right.provider &&
+    (left.model || '') === (right.model || '') &&
+    (left.search !== false) === (right.search !== false);
+}
+
+export function resolveSessionRoute(route, sessionId) {
+  const normalized = normalizeRoute(route);
+  const id = normalizeSessionId(sessionId);
+  const record = id && normalized.sessions[id] ? normalized.sessions[id] : null;
+  const spec = record
+    ? { mode: record.mode, provider: record.provider, model: record.model, search: record.search }
+    : normalized.default;
+  return {
+    sessionId: id,
+    bound: Boolean(record),
+    source: record ? 'session' : 'default',
+    spec,
+    updatedAt: record?.updatedAt || normalized.updatedAt,
+    isDefault: specEquals(spec, normalized.default),
+  };
+}
+
+export function routeViewForSession(route, sessionId) {
+  const normalized = normalizeRoute(route);
+  const resolved = resolveSessionRoute(normalized, sessionId);
+  return {
+    ...normalized,
+    ...resolved.spec,
+    default: normalized.default,
+    sessions: normalized.sessions,
+    session: {
+      id: resolved.sessionId,
+      bound: resolved.bound,
+      source: resolved.source,
+      isDefault: resolved.isDefault,
+      updatedAt: resolved.updatedAt,
+    },
+    isDefault: resolved.isDefault,
   };
 }
 
 export function readCascadeRoute(path) {
   try {
-    return validateRoute(readJson(path));
+    return normalizeRoute(readJson(path));
   } catch (error) {
     const detail = error?.code === 'ENOENT' ? '文件不存在' : (error?.message || error?.code || error?.name);
     throw new Error(`cascade-route.json 无法读取或已损坏（${detail}），接力已中止`, { cause: error });
@@ -174,6 +294,25 @@ export function routeRevisionMatches(path, revision) {
   }
 }
 
+export function prepareSessionRoute(path, sessionId, now = Date.now()) {
+  const id = normalizeSessionId(sessionId);
+  const at = Number.isFinite(Number(now)) ? Number(now) : Date.now();
+  if (!id) return routeViewForSession(readCascadeRoute(path), '');
+  return transaction(path, () => {
+    const current = readCascadeRoute(path);
+    const record = current.sessions[id];
+    const sessions = pruneSessions({
+      ...current.sessions,
+      [id]: record
+        ? { ...record, updatedAt: Math.max(at, Number(record.updatedAt) || 0) }
+        : { ...current.default, updatedAt: at },
+    }, id);
+    const next = normalizeRoute({ ...serializeRoute(current), sessions });
+    atomicJson(path, serializeRoute(next));
+    return routeViewForSession(next, id);
+  });
+}
+
 export function writeCascadeRoute(path, revision, changes, now = Date.now(), expectedProbe) {
   if (!Number.isSafeInteger(revision) || revision < 0) throw new Error('invalid expected route revision');
   if (!isPlainObject(changes)) throw new Error('route changes must be an object');
@@ -184,13 +323,69 @@ export function writeCascadeRoute(path, revision, changes, now = Date.now(), exp
     if (expectedProbe !== undefined &&
         JSON.stringify(current.probe) !== JSON.stringify(normalizeProbe(expectedProbe))) return null;
     if (!probeOnly && revision === Number.MAX_SAFE_INTEGER) throw new Error('路由 revision 已达上限');
-    const next = validateRoute({
-      ...current,
-      ...changes,
+    const { probe, ...routeChanges } = changes;
+    const next = normalizeRoute({
+      version: 2,
+      default: Object.keys(routeChanges).length ? normalizeRouteSpec({ ...current.default, ...routeChanges }) : current.default,
+      sessions: pruneSessions(current.sessions),
       updatedAt: probeOnly ? current.updatedAt : (Number.isFinite(Number(now)) ? Number(now) : Date.now()),
       revision: probeOnly ? revision : revision + 1,
+      probe: probe !== undefined ? probe : current.probe,
     });
-    atomicJson(path, next);
+    atomicJson(path, serializeRoute(next));
+    return next;
+  });
+}
+
+export function writeDefaultRoute(path, revision, changes, now = Date.now(), expectedProbe) {
+  if (!Number.isSafeInteger(revision) || revision < 0) throw new Error('invalid expected route revision');
+  if (!isPlainObject(changes)) throw new Error('route changes must be an object');
+  return transaction(path, () => {
+    const current = readCascadeRoute(path);
+    if (current.revision !== revision) return null;
+    if (expectedProbe !== undefined &&
+        JSON.stringify(current.probe) !== JSON.stringify(normalizeProbe(expectedProbe))) return null;
+    if (revision === Number.MAX_SAFE_INTEGER) throw new Error('路由 revision 已达上限');
+    const { probe, ...routeChanges } = changes;
+    const next = normalizeRoute({
+      version: 2,
+      default: normalizeRouteSpec({ ...current.default, ...routeChanges }),
+      sessions: pruneSessions(current.sessions),
+      updatedAt: Number.isFinite(Number(now)) ? Number(now) : Date.now(),
+      revision: revision + 1,
+      probe: probe !== undefined ? probe : current.probe,
+    });
+    atomicJson(path, serializeRoute(next));
+    return next;
+  });
+}
+
+export function writeSessionRoute(path, revision, sessionId, changes, now = Date.now()) {
+  if (!Number.isSafeInteger(revision) || revision < 0) throw new Error('invalid expected route revision');
+  if (!isPlainObject(changes)) throw new Error('route changes must be an object');
+  const id = normalizeSessionId(sessionId);
+  if (!id) throw new Error('invalid session id');
+  return transaction(path, () => {
+    const current = readCascadeRoute(path);
+    if (current.revision !== revision) return null;
+    if (revision === Number.MAX_SAFE_INTEGER) throw new Error('路由 revision 已达上限');
+    const { probe, ...routeChanges } = changes;
+    const base = current.sessions[id] ? normalizeRouteSpec(current.sessions[id]) : current.default;
+    const spec = normalizeRouteSpec({ ...base, ...routeChanges });
+    const updatedAt = Number.isFinite(Number(now)) ? Number(now) : Date.now();
+    const sessions = pruneSessions({
+      ...current.sessions,
+      [id]: { ...spec, updatedAt },
+    }, id);
+    const next = normalizeRoute({
+      version: 2,
+      default: current.default,
+      sessions,
+      updatedAt,
+      revision: revision + 1,
+      probe: probe !== undefined ? probe : current.probe,
+    });
+    atomicJson(path, serializeRoute(next));
     return next;
   });
 }

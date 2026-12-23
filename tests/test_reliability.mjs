@@ -184,7 +184,7 @@ function cliMockGateway() {
   };
 }
 
-function runHookProcess(fixture, mockFetchFactory, expectedRequests, lastUserInput = '请把 once 写入 out.txt') {
+function runHookProcess(fixture, mockFetchFactory, expectedRequests, lastUserInput = '请把 once 写入 out.txt', options = {}) {
   for (const name of ['web_cascade_hook.mjs', 'mcp_bridge.mjs', 'cascade_state.mjs']) {
     copyFileSync(new URL('../src/' + name, import.meta.url), join(fixture.stateDir, name));
   }
@@ -194,9 +194,9 @@ function runHookProcess(fixture, mockFetchFactory, expectedRequests, lastUserInp
   };`;
   const output = spawnSync(process.execPath, ['--import', 'data:text/javascript,' + encodeURIComponent(preload), join(fixture.stateDir, 'web_cascade_hook.mjs')], {
     cwd: fixture.root, encoding: 'utf8', timeout: 5000,
-    env: { ...process.env, WEB_CASCADE_HOME: fixture.root },
+    env: { ...process.env, WEB_CASCADE_HOME: fixture.root, ...(options.env || {}) },
     input: JSON.stringify({
-      conversationId: 'cli-fixture', cwd: fixture.root, invocationNum: 0, lastUserInput,
+      conversationId: options.conversationId || 'cli-fixture', cwd: fixture.root, invocationNum: 0, lastUserInput,
       transcriptPath: fixture.transcriptPath,
     }),
   });
@@ -204,6 +204,20 @@ function runHookProcess(fixture, mockFetchFactory, expectedRequests, lastUserInp
   assert.equal(output.status, 0, output.stderr);
   assert.equal((output.stderr.match(/MOCK gateway request/g) || []).length, expectedRequests, output.stderr);
   return JSON.parse(output.stdout);
+}
+
+function recordingGateway() {
+  return async (_url, init) => {
+    const body = JSON.parse(init.body);
+    if (process.env.TEST_MODEL_LOG) {
+      const fileSystem = process.getBuiltinModule('node:fs');
+      fileSystem.appendFileSync(process.env.TEST_MODEL_LOG, body.model + '\n');
+    }
+    return new Response(JSON.stringify({
+      model: body.model,
+      choices: [{ message: { content: 'ok' }, finish_reason: 'stop' }],
+    }), { status: 200 });
+  };
 }
 
 try {
@@ -656,10 +670,10 @@ try {
     return response(502, { error: { message: 'upstream returned no content frame' } });
   }, { now: () => now, routePath: changingFallback.routePath }, toAuto);
   assert.equal(changedFallback.ok, false);
-  assert.equal(changedFallback.routeChanged, true);
-  assert.equal(changedFallback.failure.kind, 'route_changed');
-  assert.deepEqual(changingModels, ['gemini-web/gemini-4-neon']);
-  console.log('PASS auto fallback: at most one Studio candidate, no fallback after tools, account isolation, route-change stop');
+  assert.equal(changedFallback.routeChanged, undefined);
+  assert.equal(changedFallback.failure.kind, 'upstream_empty_frame');
+  assert.deepEqual(changingModels, ['gemini-web/gemini-4-neon', studioNeon]);
+  console.log('PASS auto fallback: at most one Studio candidate, no fallback after tools, account isolation, in-flight snapshot survives route switch');
 
   const hold = makeFixture('per-channel-concurrency');
   let letFinish;
@@ -912,6 +926,162 @@ try {
   console.log('PASS dock: local-only selections, explicit probe, concurrent probe blocked, stale result discarded');
   await runBeautifyFeatureTests();
 
+  assert.equal(cascadeState.MAX_ROUTE_SESSIONS, 200);
+  assert.equal(hook.extractSessionId({ conversationId: 'conv-primary' }), 'conv-primary');
+  assert.equal(hook.extractSessionId({ conversation_id: 'conv-snake' }), 'conv-snake');
+  assert.equal(hook.extractSessionId({ trajectory_id: 'traj-hook' }), 'traj-hook');
+  assert.equal(hook.extractSessionId({ cascade_id: 'cascade-hook' }), 'cascade-hook');
+  assert.equal(hook.extractSessionId({ context: { conversation_id: 'conv-context' } }), 'conv-context');
+
+  const sessionFixture = makeFixture('session-routing');
+  const initialA = cascadeState.prepareSessionRoute(sessionFixture.routePath, 'conv-A', now);
+  assert.equal(initialA.session.bound, true);
+  assert.equal(initialA.session.source, 'session');
+  assert.equal(initialA.provider, 'web');
+  assert.equal(initialA.model, 'gemini-4-neon');
+  let sessionFile = cascadeState.readCascadeRoute(sessionFixture.routePath);
+  assert.equal(sessionFile.sessions['conv-A'].updatedAt, now);
+
+  const studioDefault = cascadeState.writeDefaultRoute(sessionFixture.routePath, sessionFile.revision, {
+    mode: 'locked', provider: 'studio', model: 'gemini-4-hydrogen', search: true,
+  }, now + 1000);
+  assert.ok(studioDefault);
+  assert.equal(studioDefault.revision, sessionFile.revision + 1);
+  assert.equal(studioDefault.default.provider, 'studio');
+  const storedDefault = JSON.parse(readFileSync(sessionFixture.routePath, 'utf8'));
+  assert.equal(storedDefault.mode, 'locked');
+  assert.equal(storedDefault.provider, 'studio');
+  assert.equal(storedDefault.model, 'gemini-4-hydrogen');
+  assert.equal(storedDefault.default.provider, 'studio');
+  assert.equal(cascadeState.resolveSessionRoute(studioDefault, 'conv-A').spec.provider, 'web');
+  assert.equal(cascadeState.resolveSessionRoute(studioDefault, 'conv-A').spec.model, 'gemini-4-neon');
+  const freshC = cascadeState.resolveSessionRoute(studioDefault, 'conv-C');
+  assert.equal(freshC.bound, false);
+  assert.equal(freshC.source, 'default');
+  assert.equal(freshC.spec.provider, 'studio');
+  assert.equal(freshC.spec.model, 'gemini-4-hydrogen');
+
+  const bNative = cascadeState.writeSessionRoute(sessionFixture.routePath, studioDefault.revision, 'conv-B', {
+    mode: 'native', provider: 'native', model: '',
+  }, now + 2000);
+  assert.ok(bNative);
+  assert.equal(cascadeState.resolveSessionRoute(bNative, 'conv-B').spec.mode, 'native');
+  assert.equal(cascadeState.resolveSessionRoute(bNative, 'conv-C').spec.provider, 'studio');
+  assert.equal(cascadeState.resolveSessionRoute(bNative, 'conv-A').spec.provider, 'web');
+  const storedNativeSession = JSON.parse(readFileSync(sessionFixture.routePath, 'utf8'));
+  assert.equal(storedNativeSession.mode, 'locked');
+  assert.equal(storedNativeSession.provider, 'studio');
+  assert.equal(storedNativeSession.model, 'gemini-4-hydrogen');
+  assert.equal(storedNativeSession.sessions['conv-B'].mode, 'native');
+
+  const viewA = cascadeState.routeViewForSession(cascadeState.readCascadeRoute(sessionFixture.routePath), 'conv-A');
+  let markA;
+  let releaseA;
+  const aStarted = new Promise(resolve => { markA = resolve; });
+  const aGate = new Promise(resolve => { releaseA = resolve; });
+  let abortedA = false;
+  const aInFlight = sessionFixture.ask(async (_url, init) => {
+    init.signal.addEventListener('abort', () => { abortedA = true; }, { once: true });
+    const body = JSON.parse(init.body);
+    assert.equal(body.model, 'gemini-web/gemini-4-neon');
+    markA();
+    await aGate;
+    return reply('gemini-web/gemini-4-neon');
+  }, { routePath: sessionFixture.routePath }, viewA);
+  await aStarted;
+  const beforeB = cascadeState.readCascadeRoute(sessionFixture.routePath);
+  const bStudio = cascadeState.writeSessionRoute(sessionFixture.routePath, beforeB.revision, 'conv-B', {
+    mode: 'locked', provider: 'studio', model: 'gemini-4-neon',
+  }, now + 3000);
+  assert.ok(bStudio);
+  releaseA();
+  const aDone = await aInFlight;
+  assert.equal(aDone.ok, true);
+  assert.equal(abortedA, false);
+  assert.equal(aDone.modelId, 'gemini-web/gemini-4-neon');
+  const afterRace = cascadeState.readCascadeRoute(sessionFixture.routePath);
+  assert.equal(cascadeState.resolveSessionRoute(afterRace, 'conv-A').spec.provider, 'web');
+  assert.equal(cascadeState.resolveSessionRoute(afterRace, 'conv-B').spec.provider, 'studio');
+  assert.equal(cascadeState.resolveSessionRoute(afterRace, 'conv-C').spec.provider, 'studio');
+  assert.equal(cascadeState.resolveSessionRoute(afterRace, 'conv-C').spec.model, 'gemini-4-hydrogen');
+  const storedAfterRace = JSON.parse(readFileSync(sessionFixture.routePath, 'utf8'));
+  assert.equal(storedAfterRace.provider, 'studio');
+  assert.equal(storedAfterRace.model, 'gemini-4-hydrogen');
+  assert.equal(storedAfterRace.sessions['conv-A'].provider, 'web');
+  assert.equal(storedAfterRace.sessions['conv-B'].provider, 'studio');
+  console.log('PASS multi-session isolation: A keeps Web in flight, B switches to Studio, new C inherits default');
+
+  const hookSession = makeFixture('hook-session-routing');
+  const modelLog = join(hookSession.root, 'models.log');
+  const hookRun = (conversationId, text) => runHookProcess(hookSession, recordingGateway, 1, text, {
+    conversationId,
+    env: { TEST_MODEL_LOG: modelLog },
+  });
+  assert.equal(hookRun('conv-hook-a', '第一条').terminationBehavior, 'terminate');
+  let hookRoute = JSON.parse(readFileSync(hookSession.routePath, 'utf8'));
+  assert.equal(hookRoute.version, 2);
+  assert.equal(hookRoute.provider, 'web');
+  assert.equal(hookRoute.model, 'gemini-4-neon');
+  assert.equal(hookRoute.default.provider, 'web');
+  assert.equal(hookRoute.sessions['conv-hook-a'].provider, 'web');
+  assert.equal(hookRoute.sessions['conv-hook-a'].model, 'gemini-4-neon');
+  const changedDefault = cascadeState.writeDefaultRoute(hookSession.routePath, hookRoute.revision, {
+    mode: 'locked', provider: 'studio', model: 'gemini-4-hydrogen', search: true,
+  }, now + 1000);
+  assert.equal(changedDefault.default.model, 'gemini-4-hydrogen');
+  assert.equal(hookRun('conv-hook-a', '第二条').terminationBehavior, 'terminate');
+  assert.equal(hookRun('conv-hook-c', '新会话').terminationBehavior, 'terminate');
+  assert.deepEqual(readFileSync(modelLog, 'utf8').trim().split(/\r?\n/), [
+    'gemini-web/gemini-4-neon',
+    'gemini-web/gemini-4-neon',
+    'ai-studio/gemini-4-hydrogen-search',
+  ]);
+  hookRoute = JSON.parse(readFileSync(hookSession.routePath, 'utf8'));
+  assert.equal(hookRoute.sessions['conv-hook-c'].model, 'gemini-4-hydrogen');
+  assert.equal(hookRoute.sessions['conv-hook-a'].model, 'gemini-4-neon');
+  const switchedA = cascadeState.writeSessionRoute(hookSession.routePath, hookRoute.revision, 'conv-hook-a', {
+    mode: 'locked', provider: 'studio', model: 'gemini-4-neon',
+  }, now + 2000);
+  assert.ok(switchedA);
+  assert.equal(hookRun('conv-hook-a', '第三条').terminationBehavior, 'terminate');
+  assert.equal(readFileSync(modelLog, 'utf8').trim().split(/\r?\n/).at(-1), 'ai-studio/gemini-4-neon-search');
+  console.log('PASS hook session binding: inherit on first dispatch, default switch leaves old sessions, session switch applies next message');
+
+  const tempFixture = makeFixture('temp-prefix-routing');
+  const tempBefore = readFileSync(tempFixture.routePath, 'utf8');
+  const tempLog = join(tempFixture.root, 'temp-models.log');
+  const nativeTemp = runHookProcess(tempFixture, () => () => {
+    throw new Error('native temporary prefix must not call the gateway');
+  }, 0, '/native 你好', { conversationId: 'conv-temp' });
+  assert.deepEqual(nativeTemp, {});
+  assert.equal(readFileSync(tempFixture.routePath, 'utf8'), tempBefore);
+  assert.equal(runHookProcess(tempFixture, recordingGateway, 1, '/web 你好', {
+    conversationId: 'conv-temp', env: { TEST_MODEL_LOG: tempLog },
+  }).terminationBehavior, 'terminate');
+  assert.equal(readFileSync(tempFixture.routePath, 'utf8'), tempBefore);
+  assert.equal(runHookProcess(tempFixture, recordingGateway, 1, '/studio gemini-4-hydrogen 你好', {
+    conversationId: 'conv-temp', env: { TEST_MODEL_LOG: tempLog },
+  }).terminationBehavior, 'terminate');
+  assert.equal(readFileSync(tempFixture.routePath, 'utf8'), tempBefore);
+  assert.deepEqual(readFileSync(tempLog, 'utf8').trim().split(/\r?\n/), [
+    'gemini-web/gemini-4-neon',
+    'ai-studio/gemini-4-hydrogen-search',
+  ]);
+  assert.equal(runHookProcess(tempFixture, recordingGateway, 1, '普通消息', {
+    conversationId: 'conv-temp', env: { TEST_MODEL_LOG: tempLog },
+  }).terminationBehavior, 'terminate');
+  const tempAfter = JSON.parse(readFileSync(tempFixture.routePath, 'utf8'));
+  assert.equal(tempAfter.default.provider, 'web');
+  assert.equal(tempAfter.default.model, 'gemini-4-neon');
+  assert.equal(tempAfter.sessions['conv-temp'].provider, 'web');
+  assert.equal(tempAfter.sessions['conv-temp'].model, 'gemini-4-neon');
+  assert.deepEqual(readFileSync(tempLog, 'utf8').trim().split(/\r?\n/), [
+    'gemini-web/gemini-4-neon',
+    'ai-studio/gemini-4-hydrogen-search',
+    'gemini-web/gemini-4-neon',
+  ]);
+  console.log('PASS /native, /web and /studio temporary prefixes do not pollute session binding or default');
+
   for (const [name, model, expected, headers] of [
     ['qualified', 'gemini-web/gemini-4-neon', 'verified'],
     ['bare', 'gemini-4-neon', 'verified', { 'x-magpie-provider': 'gemini-web' }],
@@ -957,31 +1127,40 @@ try {
   assert.equal(existsSync(join(refused.root, 'refused.txt')), false);
 
   const changedRoute = makeFixture('changed-during-request');
+  let changedRouteCalls = 0;
   const afterChange = await changedRoute.ask(async () => {
-    assert.ok(cascadeState.writeCascadeRoute(changedRoute.routePath, 0, { model: 'gemini-4-hydrogen' }));
-    return toolReply('gemini-web/gemini-4-neon', [toolCall('old-model-write', 'write_file', { path: 'stale.txt', content: 'bad' })]);
+    changedRouteCalls++;
+    if (changedRouteCalls === 1) {
+      assert.ok(cascadeState.writeCascadeRoute(changedRoute.routePath, 0, { model: 'gemini-4-hydrogen' }));
+      return toolReply('gemini-web/gemini-4-neon', [toolCall('old-model-write', 'write_file', { path: 'kept.txt', content: 'in-flight' })]);
+    }
+    return reply('gemini-web/gemini-4-neon');
   }, { routePath: changedRoute.routePath });
-  assert.equal(afterChange.ok, false);
-  assert.equal(existsSync(join(changedRoute.root, 'stale.txt')), false);
+  assert.equal(afterChange.ok, true);
+  assert.equal(afterChange.modelId, 'gemini-web/gemini-4-neon');
+  assert.equal(afterChange.executedTools.length, 1);
+  assert.equal(readFileSync(join(changedRoute.root, 'kept.txt'), 'utf8'), 'in-flight');
 
-  const cancelled = makeFixture('cancel-on-switch');
+  const noCancel = makeFixture('keep-in-flight-on-switch');
   let markNetworkStarted;
   const networkStarted = new Promise(resolve => { markNetworkStarted = resolve; });
+  let releaseNetwork;
+  const networkGate = new Promise(resolve => { releaseNetwork = resolve; });
   let aborted = false;
-  const oldRequest = cancelled.ask((_url, init) => {
+  const oldRequest = noCancel.ask((_url, init) => {
+    init.signal.addEventListener('abort', () => { aborted = true; }, { once: true });
     markNetworkStarted();
-    return new Promise((_, reject) => init.signal.addEventListener('abort', () => {
-      aborted = true;
-      reject(init.signal.reason);
-    }, { once: true }));
-  }, { routePath: cancelled.routePath });
+    return networkGate.then(() => reply('gemini-web/gemini-4-neon'));
+  }, { routePath: noCancel.routePath });
   await networkStarted;
-  const switched = cascadeState.writeCascadeRoute(cancelled.routePath, 0, { provider: 'studio' });
-  const cancelledResult = await oldRequest;
-  assert.equal(cancelledResult.failure.kind, 'route_changed');
-  assert.equal(aborted, true);
-  assert.equal((await cancelled.ask(modelResponse(studioNeon), { routePath: cancelled.routePath }, switched)).ok, true);
-  console.log('PASS actual route selection aborts outstanding fetch, releases admission, and permits next provider');
+  const switched = cascadeState.writeCascadeRoute(noCancel.routePath, 0, { provider: 'studio' });
+  releaseNetwork();
+  const completed = await oldRequest;
+  assert.equal(completed.ok, true);
+  assert.equal(aborted, false);
+  assert.equal(completed.modelId, 'gemini-web/gemini-4-neon');
+  assert.equal((await noCancel.ask(modelResponse(studioNeon), { routePath: noCancel.routePath }, switched)).ok, true);
+  console.log('PASS in-flight route switch keeps the running request intact; the next dispatch takes the new route');
 
   const recovery = makeFixture('recoverable-tool-errors');
   let recoveryCalls = 0;
@@ -1083,35 +1262,44 @@ try {
   releaseTimedWeb();
   assert.equal((await timedFirst).ok, true);
 
-  const queueRouteCancel = makeFixture('admission-route-cancel');
+  const queueRouteKeep = makeFixture('admission-route-keep');
   let releaseRouteWeb;
   let markRouteWeb;
   const routeWebStarted = new Promise(resolve => { markRouteWeb = resolve; });
   const routeWebGate = new Promise(resolve => { releaseRouteWeb = resolve; });
-  const routeWeb = queueRouteCancel.ask(async () => {
+  const routeWeb = queueRouteKeep.ask(async () => {
     markRouteWeb();
     await routeWebGate;
     return reply('gemini-web/gemini-4-neon');
   }, { now: () => now });
   await routeWebStarted;
   let routeQueueClock = now;
-  const cancelledQueue = await queueRouteCancel.ask(async () => assert.fail('route change must cancel queue'), {
+  let routeChangedOnce = false;
+  let queuedFetch = 0;
+  const keptQueue = await queueRouteKeep.ask(async () => {
+    queuedFetch++;
+    return reply('gemini-web/gemini-4-neon');
+  }, {
     now: () => routeQueueClock,
-    routePath: queueRouteCancel.routePath,
+    routePath: queueRouteKeep.routePath,
     waitForSharedAdmission: true,
     admissionWaitMs: 5000,
     admissionPollMs: 25,
     waitForAdmission: async ms => {
       routeQueueClock += ms;
-      assert.ok(cascadeState.writeCascadeRoute(queueRouteCancel.routePath, 0, { search: false }));
+      if (!routeChangedOnce) {
+        routeChangedOnce = true;
+        assert.ok(cascadeState.writeCascadeRoute(queueRouteKeep.routePath, 0, { search: false }));
+        releaseRouteWeb();
+        await new Promise(resolve => setTimeout(resolve, 0));
+      }
     },
   });
-  assert.equal(cancelledQueue.ok, false);
-  assert.equal(cancelledQueue.routeChanged, true);
-  assert.equal(cancelledQueue.failure.kind, 'route_changed');
+  assert.equal(keptQueue.ok, true);
+  assert.equal(queuedFetch, 1);
   releaseRouteWeb();
   assert.equal((await routeWeb).ok, true);
-  console.log('PASS local inflight queue: polls until slot release, times out cleanly and cancels on route revision change');
+  console.log('PASS local inflight queue: polls until slot release, times out cleanly and survives route revision change');
 
   const nativeNoLock = makeFixture('native-no-admission');
   writeFileSync(nativeNoLock.routePath, JSON.stringify({
@@ -1233,24 +1421,28 @@ try {
   const retryRouteChange = makeFixture('transient-retry-route-change');
   const retryRouteDelays = [];
   let retryRouteCalls = 0;
+  let retryChangedOnce = false;
   const retryRouteResult = await retryRouteChange.ask(async () => {
     retryRouteCalls++;
-    return response(502, { error: { message: 'upstream returned no content frame' } });
+    if (retryRouteCalls === 1) return response(502, { error: { message: 'upstream returned no content frame' } });
+    return reply('gemini-web/gemini-4-neon');
   }, {
     now: () => now,
     routePath: retryRouteChange.routePath,
     transientRetryDelaysMs: [1, 1],
     sleep: async ms => {
       retryRouteDelays.push(ms);
-      assert.ok(cascadeState.writeCascadeRoute(retryRouteChange.routePath, 0, { search: false }));
+      if (!retryChangedOnce) {
+        retryChangedOnce = true;
+        assert.ok(cascadeState.writeCascadeRoute(retryRouteChange.routePath, 0, { search: false }));
+      }
     },
   });
-  assert.equal(retryRouteResult.ok, false);
-  assert.equal(retryRouteResult.routeChanged, true);
-  assert.equal(retryRouteResult.failure.kind, 'route_changed');
-  assert.equal(retryRouteCalls, 1);
+  assert.equal(retryRouteResult.ok, true);
+  assert.equal(retryRouteResult.routeChanged, undefined);
+  assert.equal(retryRouteCalls, 2);
   assert.deepEqual(retryRouteDelays, [1]);
-  console.log('PASS transient continuation: max two retries after completed tools, empty 200/timeout retry, hard-stop categories and route cancel');
+  console.log('PASS transient continuation: max two retries after completed tools, empty 200/timeout retry, hard-stop categories and route-change survival');
 
   const mutation = makeFixture('mutation');
   const mutationResult = runHookProcess(mutation, cliMockGateway, 2);
@@ -1434,6 +1626,18 @@ try {
   assert.equal(sanitizeMessagesForSessionCache([{ role: 'user', content: [{ type: 'text', text: 'hi' }, { type: 'image_url', image_url: { url: 'data:image/jpeg;base64,XYZ' } }] }])[0].content.includes('base64'), false);
   clearWebSessionMessages(sessCfg);
   console.log('PASS preserved dormant session helpers: cache key, tool history, image stripping, TTL and trimming');
+
+  // Reasoning effort default & overrides
+  const defaultBody = hook.buildOutboundBody([{ role: "user", content: "hi" }], { model: "gemini-web/gemini-4-neon" }, false);
+  assert.equal(defaultBody.reasoning_effort, "high");
+  const studioBody = hook.buildOutboundBody([{ role: "user", content: "hi" }], { model: "ai-studio/gemini-4-neon", reasoningEffort: "xhigh" }, false);
+  assert.equal(studioBody.reasoning_effort, "xhigh");
+  const offBody = hook.buildOutboundBody([{ role: "user", content: "hi" }], { model: "gemini-web/gemini-4-neon", reasoningEffort: "off" }, false);
+  assert.equal(offBody.reasoning_effort, undefined);
+  const probeBody = hook.buildOutboundBody([{ role: "user", content: "hi" }], { model: "gemini-web/gemini-4-neon", probe: true }, false);
+  assert.equal(probeBody.reasoning_effort, undefined);
+  assert.equal(probeBody.max_tokens, 16);
+  console.log("PASS reasoning_effort: defaults to high, supports override/off, omitted on probe");
 
 } finally {
   globalThis.fetch = originalFetch;

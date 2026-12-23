@@ -16,7 +16,20 @@ import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { MCP_META_TOOLS, loadMcpBridgeConfig, createMcpBridgeSession } from './mcp_bridge.mjs';
-import { admitWeb, admissionPathFor, claimCascadeTurn, isAccountFailure, readCascadeRoute, RATE_HOUR_LIMIT, settleWeb, writeCascadeRoute } from './cascade_state.mjs';
+import {
+  admitWeb,
+  admissionPathFor,
+  claimCascadeTurn,
+  isAccountFailure,
+  normalizeSessionId,
+  prepareSessionRoute,
+  readCascadeRoute,
+  RATE_HOUR_LIMIT,
+  resolveSessionRoute,
+  routeViewForSession,
+  settleWeb,
+  writeCascadeRoute,
+} from './cascade_state.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -238,6 +251,7 @@ function loadConfig(configPath = CONFIG_PATH) {
     geminiWebAdminUrl: 'http://127.0.0.1:8083',
     quotasUrl: 'http://127.0.0.1:3425/v1/magpie/quotas',
     model: 'group/neon-web-first',
+    reasoningEffort: 'high',
     timeoutMs: 180000,
     timeoutRetries: 0,
     waitForSharedAdmission: true,
@@ -780,7 +794,7 @@ export function isTransientGatewayFailure(result = {}, failure = classifyGateway
   if ([
     'auth', 'security_challenge', 'quota', 'cooldown', 'rph', 'rpm', 'local_slot_full',
     'proxy_circuit', 'upstream_refusal', 'model_mismatch', 'model_identity_unknown',
-    'admission_corrupt', 'route_changed', 'payload_limit',
+    'admission_corrupt', 'payload_limit',
   ].includes(kind)) return false;
   if (['upstream_empty_frame', 'timeout', 'network'].includes(kind)) return true;
   return [502, 503].includes(Number(result?.status) || 0);
@@ -846,7 +860,10 @@ function updateLockedProbe(expectedModelId, status, message, until = 0, options 
   try {
     const current = readRouteState(routePath);
     if (current.revision !== options.expectedRevision) return false;
-    if (current.mode !== 'locked' || resolveLockedModel(current) !== expectedModelId) return false;
+    const route = options.sessionId
+      ? resolveSessionRoute(current, options.sessionId).spec
+      : current.default;
+    if (route.mode !== 'locked' || resolveLockedModel(route) !== expectedModelId) return false;
     if (current.probe.status === 'probing' && (options.now ?? Date.now()) - current.probe.at < 35000) return false;
     const next = writeCascadeRoute(routePath, current.revision, {
       probe: {
@@ -890,7 +907,8 @@ function externalTranscriptText(row) {
 }
 
 export function currentTranscriptTurn(input, userText) {
-  if (!input?.conversationId || !input.transcriptPath || !existsSync(input.transcriptPath)) return null;
+  const conversationId = extractSessionId(input);
+  if (!conversationId || !input.transcriptPath || !existsSync(input.transcriptPath)) return null;
   let terminal = '';
   let lines;
   try { lines = readFileSync(input.transcriptPath, 'utf8').split(/\r?\n/); }
@@ -902,7 +920,7 @@ export function currentTranscriptTurn(input, userText) {
     if (row.type === 'USER_INPUT') {
       const text = extractCleanUserRequest(row.content);
       if (text !== userText || (row.step_index === undefined && !row.created_at)) return null;
-      const conversation = createHash('sha256').update(String(input.conversationId)).digest('hex');
+      const conversation = createHash('sha256').update(conversationId).digest('hex');
       const key = createHash('sha256').update(JSON.stringify([row.step_index, row.created_at, userText])).digest('hex');
       return { conversation, key, terminal };
     }
@@ -947,6 +965,47 @@ export function shouldPassthroughToNative(userText, cfg) {
   }
 
   return { pass: false, reason: 'external_cascade' };
+}
+
+export function extractSessionId(input, env = process.env) {
+  const candidates = [
+    input?.conversationId,
+    input?.conversation_id,
+    input?.sessionId,
+    input?.session_id,
+    input?.cascadeId,
+    input?.cascade_id,
+    input?.trajectoryId,
+    input?.trajectory_id,
+    input?.context?.conversationId,
+    input?.context?.conversation_id,
+    input?.context?.sessionId,
+    input?.context?.cascadeId,
+    input?.context?.trajectoryId,
+    env?.ANTIGRAVITY_CONVERSATION_ID,
+    env?.AGY_CONVERSATION_ID,
+    env?.WEB_CASCADE_SESSION_ID,
+  ];
+  for (const candidate of candidates) {
+    const id = normalizeSessionId(candidate);
+    if (id) return id;
+  }
+  return '';
+}
+
+export function parseTemporaryRoutePrefix(text) {
+  const raw = String(text || '').trim();
+  const match = /^\/(web|studio)(?=$|[\s:])([\s\S]*)$/i.exec(raw);
+  if (!match) return null;
+  const provider = match[1].toLowerCase();
+  let rest = match[2].replace(/^[\s:]+/, '');
+  let model = '';
+  const firstToken = /^([a-z0-9][a-z0-9._-]*)(?=\s|$)/i.exec(rest);
+  if (firstToken && /^(?:gemini-[a-z0-9._-]+|[a-z0-9]+(?:[._-][a-z0-9]+)+)$/i.test(firstToken[1])) {
+    model = normalizeBaseModel(firstToken[1]);
+    rest = rest.slice(firstToken[0].length).replace(/^\s+/, '');
+  }
+  return { provider, model, rest };
 }
 
 function extractHistoryFromTranscript(transcriptPath, cfg) {
@@ -1542,13 +1601,23 @@ function requestTimeoutMs(cfg = {}, complex = Boolean(cfg.vision?.asked)) {
   return Math.min(ceiling, positiveLimit(complex ? cfg.timeoutMs : cfg.plainTextTimeoutMs, ceiling));
 }
 
-function buildOutboundBody(messages, cfg, useTools) {
+function resolveReasoningEffort(cfg) {
+  if (!cfg || cfg.probe === true) return '';
+  if (cfg.reasoningEffort === false || cfg.reasoningEffort === null) return '';
+  const raw = cfg.reasoningEffort === undefined ? 'high' : String(cfg.reasoningEffort).trim().toLowerCase();
+  if (!raw || raw === 'off' || raw === 'none' || raw === 'default') return '';
+  return raw;
+}
+
+export function buildOutboundBody(messages, cfg, useTools) {
   const body = {
     model: cfg.model,
     messages: [...messages],
     stream: false,
   };
   if (cfg.probe === true) body.max_tokens = 16;
+  const reasoningEffort = resolveReasoningEffort(cfg);
+  if (reasoningEffort) body.reasoning_effort = reasoningEffort;
   const isWebModel = /^gemini-web\//i.test(String(cfg.model || ''));
   const stableWebPrefix = Boolean(cfg.webMultiTurn && isWebModel);
   if (stableWebPrefix) {
@@ -1659,7 +1728,6 @@ async function callMagpieOnce(messages, cfg, useTools) {
   const controller = new AbortController();
   const timeoutMs = Math.max(1, Number(cfg.timeoutMs) || requestTimeoutMs(cfg));
   let timer;
-  let routeTimer;
   const timeout = new Promise((_, reject) => {
     timer = setTimeout(() => {
       controller.abort();
@@ -1681,19 +1749,7 @@ async function callMagpieOnce(messages, cfg, useTools) {
   }
 
   try {
-    const routeChanged = new Promise((_, reject) => {
-      if (typeof cfg.beforePost !== 'function') return;
-      routeTimer = setInterval(() => {
-        try {
-          cfg.beforePost();
-        } catch (error) {
-          reject(error);
-          controller.abort();
-        }
-      }, 500);
-    });
     const exchange = (async () => {
-      if (typeof cfg.beforePost === 'function') cfg.beforePost();
       const res = await fetchFn(cfg.gatewayUrl, {
         redirect: 'error',
         method: 'POST',
@@ -1707,7 +1763,7 @@ async function callMagpieOnce(messages, cfg, useTools) {
       const rawText = await res.text();
       return { res, rawText };
     })();
-    const { res, rawText } = await Promise.race([exchange, timeout, routeChanged]);
+    const { res, rawText } = await Promise.race([exchange, timeout]);
     if (!res.ok) {
       let payload = null;
       try {
@@ -1774,15 +1830,6 @@ async function callMagpieOnce(messages, cfg, useTools) {
       payloadTrimmed: fitted.trimmed,
     };
   } catch (err) {
-    if (err?.code === 'ROUTE_CHANGED') {
-      return {
-        ok: false,
-        status: 0,
-        routeChanged: true,
-        error: String(err.message || 'route revision changed'),
-        verificationStatus: 'unknown',
-      };
-    }
     const detail = err?.cause?.code || err?.cause?.message || '';
     const timedOut = err?.name === 'AbortError' || /timeout/i.test(String(err?.message || ''));
     return {
@@ -1792,7 +1839,6 @@ async function callMagpieOnce(messages, cfg, useTools) {
     };
   } finally {
     clearTimeout(timer);
-    clearInterval(routeTimer);
   }
 }
 
@@ -1915,12 +1961,6 @@ function executionAdmissionPath(cfg, routePath, baseCwd) {
   return join(dir, 'cascade-admission.json');
 }
 
-function routeChangedError(message) {
-  const error = new Error(message);
-  error.code = 'ROUTE_CHANGED';
-  return error;
-}
-
 export async function runExternalCascadeLoop(initialMessages, cfg, baseCwd, routeState) {
   const started = Number.isFinite(Number(cfg.started)) ? Number(cfg.started) : clockNow(cfg);
   const maxTools = positiveLimit(cfg.maxToolRounds, MAX_TOOL_ROUNDS, MAX_TOOL_ROUNDS);
@@ -2026,79 +2066,23 @@ export async function runExternalCascadeLoop(initialMessages, cfg, baseCwd, rout
   };
 
   const routePath = cfg.routePath || routeState?.__routePath || '';
-  let expectedRevision = Number.isSafeInteger(routeState?.revision) ? routeState.revision : null;
-  if (routePath && expectedRevision === null) {
-    try {
-      expectedRevision = readRouteState(routePath).revision;
-    } catch (err) {
-      return stop(err?.message || '路由状态损坏，接力已中止', {
-        routeCorrupt: true,
-        hardTerminate: true,
-        failure: {
-          kind: 'route_corrupt',
-          protected: true,
-          cooldown: false,
-          retryable: false,
-          until: 0,
-          message: err?.message || '路由状态损坏，接力已中止',
-          probeMessage: '路由状态损坏',
-        },
-      });
-    }
-  }
-  const assertRouteUnchanged = () => {
-    if (!routePath) return;
-    const current = readRouteState(routePath);
-    if (expectedRevision !== null && current.revision !== expectedRevision) {
-      throw routeChangedError('route revision changed');
-    }
-    if (strictLocked && (current.mode !== 'locked' || resolveLockedModel(current) !== lockedModel)) {
-      throw routeChangedError('locked route changed');
-    }
-    if (!strictLocked && current.mode !== 'auto') {
-      throw routeChangedError('auto route changed');
-    }
-  };
-  const stopForRouteChange = (err, hardTerminate = true) => {
-    const message = err?.message || '路由已变化，已中止外部接力';
-    return stop(message, {
-      routeChanged: true,
-      hardTerminate: hardTerminate || effects.length > 0,
-      failure: {
-        kind: 'route_changed',
-        protected: true,
-        cooldown: false,
-        retryable: false,
-        until: 0,
-        message,
-        probeMessage: '路由已变化',
-      },
-    });
-  };
   const waitForAdmissionPoll = async (ms) => {
     const delay = Math.max(0, Number(ms) || 0);
     if (typeof cfg.waitForAdmission === 'function') await cfg.waitForAdmission(delay);
     else await new Promise(resolve => setTimeout(resolve, delay));
-    assertRouteUnchanged();
   };
   const waitForTransientRetry = async (ms) => {
     const delay = Math.max(0, Number(ms) || 0);
-    if (delay === 0) {
-      assertRouteUnchanged();
-      return;
-    }
+    if (delay === 0) return;
     if (typeof cfg.sleep === 'function') {
       await cfg.sleep(delay);
-      assertRouteUnchanged();
       return;
     }
     const wallDeadline = Date.now() + delay;
     while (Date.now() < wallDeadline) {
-      assertRouteUnchanged();
       const slice = Math.max(1, Math.min(250, wallDeadline - Date.now()));
       await new Promise(resolve => setTimeout(resolve, slice));
     }
-    assertRouteUnchanged();
   };
   const continueTransient = async (res, failure, after, eligible = isTransientGatewayFailure(res, failure)) => {
     if (!eligible || transientRetries >= transientRetryDelays.length) return { retried: false };
@@ -2108,12 +2092,7 @@ export async function runExternalCascadeLoop(initialMessages, cfg, baseCwd, rout
     transientRetries++;
     logLine('transient retry ' + transientRetries + '/' + transientRetryDelays.length +
       ' kind=' + String(failure?.kind || 'unknown') + ' delayMs=' + delay + historyTag);
-    try {
-      await waitForTransientRetry(delay);
-    } catch (err) {
-      if (err?.code === 'ROUTE_CHANGED') return { retried: false, routeStop: stopForRouteChange(err) };
-      throw err;
-    }
+    await waitForTransientRetry(delay);
     return { retried: true };
   };
   const admissionPath = executionAdmissionPath(cfg, routePath, baseCwd);
@@ -2134,9 +2113,7 @@ export async function runExternalCascadeLoop(initialMessages, cfg, baseCwd, rout
     if (!activeAdmission) return null;
     const admitted = activeAdmission;
     let outcome;
-    if (failure.kind === 'route_changed') {
-      outcome = 'release';
-    } else if (isAccountFailure(failure.kind)) {
+    if (isAccountFailure(failure.kind)) {
       outcome = { type: 'cooldown', reason: failure.kind, until: failure.until, cooldownMs: firstCooldownMs };
     } else if (failure.kind === 'upstream_empty_frame') {
       outcome = { type: 'empty', until: Number(failure.until) || 0 };
@@ -2163,36 +2140,13 @@ export async function runExternalCascadeLoop(initialMessages, cfg, baseCwd, rout
   const tryStudioFallback = async (failure) => {
     if (routeState.mode !== 'auto' || provider.key !== 'web' || executedTools.length || effects.length ||
         failure?.scope !== 'provider' || !STUDIO_FALLBACK_FAILURES.has(failure.kind) ||
-        externalCalls >= maxInferences) return { switched: false, routeChanged: false };
-    try {
-      assertRouteUnchanged();
-      const model = await availableStudioModel(cfg, routeState.search !== false, workDeadline - clockNow(cfg));
-      if (!model || clockNow(cfg) >= workDeadline) return { switched: false, routeChanged: false };
-      assertRouteUnchanged();
-      provider = { key: 'studio', model };
-      transientRetries = 0;
-      logLine('request studio' + historyTag);
-      return { switched: true, routeChanged: false };
-    } catch (err) {
-      if (err?.code === 'ROUTE_CHANGED') return { switched: false, routeChanged: true };
-      throw err;
-    }
-  };
-  const stopStudioFallbackRouteChange = () => {
-    const message = '路由在切换 Studio 候选时发生变化，已中止外部接力';
-    return stop(message, {
-      routeChanged: true,
-      hardTerminate: true,
-      failure: {
-        kind: 'route_changed',
-        protected: true,
-        cooldown: false,
-        retryable: false,
-        until: 0,
-        message,
-        probeMessage: '路由已变化',
-      },
-    });
+        externalCalls >= maxInferences) return { switched: false };
+    const model = await availableStudioModel(cfg, routeState.search !== false, workDeadline - clockNow(cfg));
+    if (!model || clockNow(cfg) >= workDeadline) return { switched: false };
+    provider = { key: 'studio', model };
+    transientRetries = 0;
+    logLine('request studio' + historyTag);
+    return { switched: true };
   };
 
   mcpSession = mcpBridgeEnabled(cfg) ? createMcpBridgeSession(cfg.mcpBridgeRuntime) : null;
@@ -2200,24 +2154,6 @@ export async function runExternalCascadeLoop(initialMessages, cfg, baseCwd, rout
   const chargeToolOutput = (text) => sanitizeToolOutputForProvider(text, provider.key, perToolLimit) || '（工具已返回，未输出文本）';
 
   try {
-    try {
-      assertRouteUnchanged();
-    } catch (err) {
-      return stop(err?.message || '路由已变化，已中止外部接力', {
-        routeChanged: true,
-        hardTerminate: true,
-        failure: {
-          kind: 'route_changed',
-          protected: true,
-          cooldown: false,
-          retryable: false,
-          until: 0,
-          message: err?.message || '路由已变化，已中止外部接力',
-          probeMessage: '路由已变化',
-        },
-      });
-    }
-
     logLine('request ' + provider.key + historyTag);
     for (;;) {
       if (activeAdmission && !settleAdmission('release')) {
@@ -2252,25 +2188,7 @@ export async function runExternalCascadeLoop(initialMessages, cfg, baseCwd, rout
         ...cfg,
         model: provider.model,
         timeoutMs,
-        beforePost: () => assertRouteUnchanged(),
       };
-      try {
-        assertRouteUnchanged();
-      } catch (err) {
-        return stop(err?.message || '路由已变化，已中止外部接力', {
-          routeChanged: true,
-          hardTerminate: effects.length > 0,
-          failure: {
-            kind: 'route_changed',
-            protected: true,
-            cooldown: false,
-            retryable: false,
-            until: 0,
-            message: err?.message || '路由已变化，已中止外部接力',
-            probeMessage: '路由已变化',
-          },
-        });
-      }
       const admitted = admitPostRequest({
         providerKey: provider.key,
         modelId: provider.model,
@@ -2299,12 +2217,7 @@ export async function runExternalCascadeLoop(initialMessages, cfg, baseCwd, rout
             (admitted.failure.kind === 'inflight' || sharedDelay <= remainingWait);
           if (canWait) {
             const delay = Math.max(1, Math.min(admissionPollMs, sharedDelay, remainingWait));
-            try {
-              await waitForAdmissionPoll(delay);
-            } catch (err) {
-              if (err?.code === 'ROUTE_CHANGED') return stopForRouteChange(err);
-              throw err;
-            }
+            await waitForAdmissionPoll(delay);
             continue;
           }
         }
@@ -2312,7 +2225,6 @@ export async function runExternalCascadeLoop(initialMessages, cfg, baseCwd, rout
         admissionWaitWall = 0;
         const fallback = await tryStudioFallback(admitted.failure);
         if (fallback.switched) continue;
-        if (fallback.routeChanged) return stopStudioFallbackRouteChange();
         return stop(admitted.message, {
           status: Number(admitted.status) || 0,
           preflightCooldown: !admitted.corrupt,
@@ -2330,23 +2242,6 @@ export async function runExternalCascadeLoop(initialMessages, cfg, baseCwd, rout
       const after = clockNow(cfg);
 
       if (!res.ok) {
-        if (res.routeChanged) {
-          settleAdmission('release', after);
-          const message = '路由 revision 在请求发出前已变化，已中止外部接力';
-          return stop(message, {
-            routeChanged: true,
-            hardTerminate: true,
-            failure: {
-              kind: 'route_changed',
-              protected: true,
-              cooldown: false,
-              retryable: false,
-              until: 0,
-              message,
-              probeMessage: message,
-            },
-          });
-        }
         if (res.payloadLimit) {
           settleAdmission('release', after);
           const message = '请求体超过 96 KiB 软上限，且无法在不丢弃最新用户输入的前提下继续裁剪，已中止且未发送请求';
@@ -2384,7 +2279,6 @@ export async function runExternalCascadeLoop(initialMessages, cfg, baseCwd, rout
             (failure.kind !== 'cooldown' || provider.key === 'web')) failure.scope = 'provider';
         if (!res.malformed) {
           const continuation = await continueTransient(res, failure, after);
-          if (continuation.routeStop) return continuation.routeStop;
           if (continuation.retried) continue;
         }
         const settled = settleFailure(failure, after);
@@ -2392,7 +2286,6 @@ export async function runExternalCascadeLoop(initialMessages, cfg, baseCwd, rout
         if (settled) {
           const fallback = await tryStudioFallback(failure);
           if (fallback.switched) continue;
-          if (fallback.routeChanged) return stopStudioFallbackRouteChange();
         }
         return stop(failure.message || res.error || '上游不可用', {
           status: Number(res.status) || 0,
@@ -2409,28 +2302,6 @@ export async function runExternalCascadeLoop(initialMessages, cfg, baseCwd, rout
         ' reportedProvider=' + (verifiedFields.reportedProvider || 'unknown') +
         ' reportedModel=' + (verifiedFields.reportedModel || 'unknown') +
         ' verificationStatus=' + verifiedFields.verificationStatus + historyTag);
-      try {
-        assertRouteUnchanged();
-      } catch (err) {
-        if (res.verificationStatus === 'verified') settleAdmission('success', after);
-        else settleAdmission('release', after);
-        const message = '路由 revision 在请求期间发生变化，已中止外部接力' + (effects.length ? '；已尝试的副作用见效果清单' : '');
-        return stop(message, {
-          routeChanged: true,
-          hardStop: effects.length > 0,
-          hardTerminate: true,
-          ...verifiedFields,
-          failure: {
-            kind: 'route_changed',
-            protected: true,
-            cooldown: false,
-            retryable: false,
-            until: 0,
-            message,
-            probeMessage: message,
-          },
-        });
-      }
 
       if (res.refusal || res.finish === 'content_filter') {
         const failure = {
@@ -2510,7 +2381,6 @@ export async function runExternalCascadeLoop(initialMessages, cfg, baseCwd, rout
             !['length', 'content_filter', 'tool_calls'].includes(res.finish);
           if (emptyFrame) {
             const continuation = await continueTransient(res, failure, after, true);
-            if (continuation.routeStop) return continuation.routeStop;
             if (continuation.retried) continue;
           }
           settleFailure(failure, after);
@@ -2534,10 +2404,8 @@ export async function runExternalCascadeLoop(initialMessages, cfg, baseCwd, rout
               failure: { kind: 'codex_pending', message: 'Codex 委派仍在执行或等待输入，本轮尚未完成；已保留线程 ID 和状态，勿重复派发。' },
             });
           }
-          assertRouteUnchanged();
           logLine('waiting for delegated Codex tasks count=' + pendingCodex.length + historyTag);
-          const report = await mcpSession.waitForPendingCodex(workDeadline, assertRouteUnchanged);
-          assertRouteUnchanged();
+          const report = await mcpSession.waitForPendingCodex(workDeadline);
           const remainingCodex = mcpSession.pendingCodexThreads();
           if (remainingCodex.some(task => task.status === 'inProgress')) {
             return stop('Codex 委派未能确认完成', {
@@ -2646,16 +2514,6 @@ export async function runExternalCascadeLoop(initialMessages, cfg, baseCwd, rout
           forceFinalize = true;
           break;
         }
-        try {
-          assertRouteUnchanged();
-        } catch (err) {
-          return stop('路由 revision 发生变化，已在工具执行前中止', {
-            routeChanged: true,
-            hardStop: effects.length > 0,
-            hardTerminate: true,
-            ...verifiedFields,
-          });
-        }
         const signature = fn + JSON.stringify(args);
         const mutation = isMutatingToolCall(fn, args);
         const possibleEffect = mutation || fn === 'run_command' || fn === 'mcp_call_tool';
@@ -2679,7 +2537,7 @@ export async function runExternalCascadeLoop(initialMessages, cfg, baseCwd, rout
         let output;
         if (fn === 'mcp_list_tools' || fn === 'mcp_call_tool') {
           try {
-            output = await executeMcpTool(mcpSession, fn, args, workDeadline, assertRouteUnchanged);
+            output = await executeMcpTool(mcpSession, fn, args, workDeadline);
           } catch (err) {
             output = 'MCP error: ' + String(err?.message || '未知错误');
           }
@@ -2717,16 +2575,6 @@ export async function runExternalCascadeLoop(initialMessages, cfg, baseCwd, rout
         if (effectIndex >= 0) {
           effects[effectIndex] = fn + ' ' + effectTarget + '（已尝试，可能已生效）返回：' + firstLine;
         }
-        try {
-          assertRouteUnchanged();
-        } catch (err) {
-          return stop('路由 revision 在工具执行后发生变化，已硬终止', {
-            routeChanged: true,
-            hardStop: true,
-            hardTerminate: true,
-            ...verifiedFields,
-          });
-        }
         const toolFailed = /^(?:Error\b|MCP error:|isError:\s*true\b)/i.test(String(output).trim()) ||
           (fn === 'run_command' && /^Exit\s+(?!0\b)-?\d+/i.test(String(output).trim()));
         // Normal command exits and tool errors are observations for the current model, even after an earlier write.
@@ -2758,18 +2606,14 @@ export async function runExternalCascadeLoop(initialMessages, cfg, baseCwd, rout
       }
     }
   } catch (err) {
-    const changed = err?.code === 'ROUTE_CHANGED';
-    const message = changed
-      ? '路由 revision 在回合中发生变化，已中止外部接力'
-      : '外部接力发生异常，已中止：' + String(err?.message || err).slice(0, 240);
+    const message = '外部接力发生异常，已中止：' + String(err?.message || err).slice(0, 240);
     settleAdmission('release', clockNow(cfg));
     logLine('loop abort ' + message + historyTag);
     return stop(message, {
-      routeChanged: changed,
       hardStop: effects.length > 0,
       hardTerminate: true,
       failure: {
-        kind: changed ? 'route_changed' : 'internal_error',
+        kind: 'internal_error',
         protected: true,
         cooldown: false,
         retryable: false,
@@ -2912,8 +2756,10 @@ export async function probeLockedRoute(options = {}) {
   } catch (err) {
     throw err;
   }
-  const modelId = route.mode === 'locked' ? resolveLockedModel(route) : '';
-  const baseIdentity = probeIdentityBase(route, modelId);
+  const sessionId = normalizeSessionId(options.sessionId);
+  const spec = sessionId ? resolveSessionRoute(route, sessionId).spec : route.default;
+  const modelId = spec.mode === 'locked' ? resolveLockedModel(spec) : '';
+  const baseIdentity = probeIdentityBase(spec, modelId);
   const failureResult = (status, message, until, extra = {}) => ({
     status,
     message,
@@ -2925,7 +2771,7 @@ export async function probeLockedRoute(options = {}) {
   if (options.expectedRevision !== undefined && Number(options.expectedRevision) !== route.revision) {
     return failureResult('error', '路由 revision 已变化，已中止测连', 0);
   }
-  if (route.mode !== 'locked' || !modelId) {
+  if (spec.mode !== 'locked' || !modelId) {
     return failureResult('error', '仅严格锁定模型可以测连', 0);
   }
 
@@ -2956,7 +2802,7 @@ export async function probeLockedRoute(options = {}) {
     providerKey: modelParts(modelId).provider,
     modelId,
     cfg: probeCfg,
-    routeState: route,
+    routeState: { ...spec, probe: route.probe },
     admissionPath,
     at,
     leaseMs: probeTimeoutMs + 1000,
@@ -2978,30 +2824,18 @@ export async function probeLockedRoute(options = {}) {
       return null;
     }
   };
-  const beforePost = () => {
-    const latest = readRouteState(routePath);
-    if (latest.revision !== route.revision) throw routeChangedError('route revision changed before probe');
-    if (latest.mode !== 'locked' || resolveLockedModel(latest) !== modelId) {
-      throw routeChangedError('locked route changed before probe');
-    }
-  };
-
   let res;
   try {
     res = await callMagpieOnce(
       [{ role: 'user', content: '请只回复 OK，用于确认当前模型可用。' }],
-      { ...probeCfg, beforePost },
+      probeCfg,
       false,
     );
   } catch (err) {
     settleProbe('release', probeNow());
-    return failureResult(err?.code === 'ROUTE_CHANGED' ? 'error' : 'unknown', err?.code === 'ROUTE_CHANGED' ? '路由在测连前发生变化，已中止' : '测连异常，结果未知', 0);
+    return failureResult('unknown', '测连异常，结果未知', 0);
   }
   const after = probeNow();
-  if (res.routeChanged) {
-    settleProbe('release', after);
-    return failureResult('error', '路由 revision 在测连前已变化，已中止', 0);
-  }
   if (!res.ok) {
     if (res.payloadLimit) {
       settleProbe('release', after);
@@ -3053,12 +2887,6 @@ export async function probeLockedRoute(options = {}) {
       : failure.kind === 'upstream_empty_frame' || failure.cooldown || failure.protected && ['rph', 'rpm', 'quota', 'cooldown', 'proxy_circuit', 'auth', 'security_challenge'].includes(failure.kind)
         ? 'cooldown' : 'error';
     return failureResult(status, failure.message || res.error || '测连失败', until, { failure });
-  }
-  try {
-    beforePost();
-  } catch {
-    settleProbe('release', after);
-    return failureResult('error', '测连期间路由已更新，结果已作废', 0);
   }
   const { message, finish } = res;
   if (message?.refusal || finish === 'content_filter' || finish === 'length' ||
@@ -3136,19 +2964,22 @@ async function main() {
     return;
   }
 
-  let userInput = extractCleanUserRequest(input?.lastUserInput || '');
-  const earlyNative = shouldPassthroughToNative(userInput, cfg);
-  if (earlyNative.reason.startsWith('explicit_prefix:') || earlyNative.reason === 'slash_command') {
-    logLine('passthrough (' + earlyNative.reason + ') conv=' + String(input?.conversationId || '-'));
+  const rawUserInput = extractCleanUserRequest(input?.lastUserInput || '');
+  const tempPrefix = parseTemporaryRoutePrefix(rawUserInput);
+  const sessionId = extractSessionId(input);
+  let userInput = tempPrefix ? (tempPrefix.rest || rawUserInput) : rawUserInput;
+  const earlyNative = tempPrefix ? { pass: false, reason: 'temporary_route_prefix' } : shouldPassthroughToNative(rawUserInput, cfg);
+  if (!tempPrefix && (earlyNative.reason.startsWith('explicit_prefix:') || earlyNative.reason === 'slash_command')) {
+    logLine('passthrough (' + earlyNative.reason + ') conv=' + (sessionId || '-'));
     process.stdout.write('{}\n');
     return;
   }
 
-  const turn = currentTranscriptTurn(input, userInput);
+  const turn = currentTranscriptTurn(input, rawUserInput);
   const claimTurn = (claimNew = true) => claimCascadeTurn(join(__dirname, 'cascade-turns', turn.conversation + '.json'), turn.key, turn.terminal, claimNew);
   const rejectDuplicate = (claim) => {
     if (claim.notify) {
-      logLine('duplicate user turn suppressed conv=' + String(input?.conversationId || '-'));
+      logLine('duplicate user turn suppressed conv=' + (sessionId || '-'));
       terminateHook(EXTERNAL_REPLY_PREFIX + '【接力 · 已停止重复执行】\n\n' +
         '同一条用户消息已经收到接力结果。为保护已有进度，已阻止宿主重复发起请求。需要接着处理时请发送新的消息。', true);
     } else {
@@ -3163,7 +2994,7 @@ async function main() {
 
   let routeState;
   try {
-    routeState = readRouteState(ROUTE_PATH);
+    routeState = routeViewForSession(readRouteState(ROUTE_PATH), sessionId);
   } catch (err) {
     const detail = err?.message || '路由状态无法读取或已损坏';
     logLine('route unusable: ' + detail);
@@ -3172,18 +3003,41 @@ async function main() {
     terminateHook(payload, true);
     return;
   }
+  if (tempPrefix) {
+    const fallbackModel = routeState.provider === tempPrefix.provider && routeState.model
+      ? normalizeBaseModel(routeState.model) : 'gemini-4-neon';
+    const model = tempPrefix.model || fallbackModel;
+    routeState = {
+      ...routeState,
+      mode: 'locked',
+      provider: tempPrefix.provider,
+      model,
+      search: routeState.search !== false,
+    };
+    logLine('temporary route /' + tempPrefix.provider + ' model=' + model + ' conv=' + (sessionId || '-'));
+  }
+  if (sessionId && !tempPrefix) {
+    try {
+      routeState = prepareSessionRoute(ROUTE_PATH, sessionId, Date.now());
+    } catch (err) {
+      logLine('session bind failed (read-only fallback) conv=' + sessionId + ': ' + (err?.message || err));
+      try {
+        routeState = routeViewForSession(readRouteState(ROUTE_PATH), sessionId);
+      } catch {}
+    }
+  }
 
   if (routeState.mode === 'native') {
     if (turn) {
       const claim = claimTurn(false);
       if (!claim.allowed) { rejectDuplicate(claim); return; }
     }
-    logLine('passthrough (dock native lock) conv=' + String(input?.conversationId || '-'));
+    logLine('passthrough (route native) conv=' + (sessionId || '-'));
     process.stdout.write('{}\n');
     return;
   }
 
-  cfg.cid = String(input.conversationId || '-');
+  cfg.cid = sessionId || '-';
   let uploads = [];
   if (/(?:不要|严禁|别|禁止|不允许|不许|不能).{0,8}(?:上传|外传|发给外部|发到外部|传给外部|发送图片|发给网页端)|仅限本地|只在本地/.test(userInput)) {
     logLine('passthrough (local privacy) conv=' + cfg.cid);
@@ -3206,7 +3060,7 @@ async function main() {
     decision.reason = 'router maintenance';
   }
   if (decision.pass) {
-    logLine('passthrough (' + decision.reason + ') conv=' + (input?.conversationId || '-'));
+    logLine('passthrough (' + decision.reason + ') conv=' + cfg.cid);
     process.stdout.write('{}\n');
     return;
   }
@@ -3222,7 +3076,13 @@ async function main() {
   await maybeAutoRepairBeautify(cfg);
 
   const history = extractHistoryFromTranscript(input?.transcriptPath || '', cfg);
-  const lastMsg = history[history.length - 1];
+  if (tempPrefix) {
+    const lastHistory = history[history.length - 1];
+    if (lastHistory?.role === 'user' && lastHistory.content.trim() === rawUserInput.trim()) {
+      lastHistory.content = userInput;
+    }
+  }
+  let lastMsg = history[history.length - 1];
   if (!lastMsg || lastMsg.role !== 'user' || lastMsg.content.trim() !== userInput.trim()) {
     history.push({ role: 'user', content: userInput });
   }
@@ -3290,7 +3150,13 @@ async function main() {
 
   const started = clockNow(cfg);
   cfg.attemptedEffects = mainPendingEffects;
-  const result = await runExternalCascadeLoop(messages, cfg, baseCwd, routeState);
+  const turnRoute = Object.freeze({
+    mode: routeState.mode,
+    provider: routeState.provider,
+    model: routeState.model,
+    search: routeState.search,
+  });
+  const result = await runExternalCascadeLoop(messages, cfg, baseCwd, turnRoute);
   mainPendingEffects = Array.isArray(result.effects) ? result.effects : [];
   const elapsedMs = clockNow(cfg) - started;
 
@@ -3308,13 +3174,14 @@ async function main() {
     const until = isCooldown && Number(failure.until) > clockNow(cfg) ? Number(failure.until) : 0;
     const probeMessage = failure.probeMessage || failure.message || result.error || '网关不可达或请求超时';
     const failureDetail = failure.message || probeMessage;
-    const probeEligible = routeState.mode === 'locked' && targetModel && !result.routeChanged &&
+    const probeEligible = !tempPrefix && routeState.mode === 'locked' && targetModel &&
       !result.admissionCorrupt && failure.kind !== 'route_corrupt' && failure.kind !== 'internal_error' &&
       failure.scope !== 'shared';
     if (probeEligible) {
       updateLockedProbe(targetModel, isCooldown ? 'cooldown' : 'error', probeMessage, until, {
         routePath: ROUTE_PATH,
         expectedRevision: routeState.revision,
+        sessionId,
         now: clockNow(cfg),
       });
     }
@@ -3344,9 +3211,9 @@ async function main() {
   if (cfg.webMultiTurn && result.verificationStatus === 'verified' && servedModel) {
     saveWebSessionMessages(cfg, servedModel, result.sessionMessages, userInput, result.reply);
   }
-  if (routeState.mode === 'locked' && result.verificationStatus === 'verified' && servedModel) {
+  if (!tempPrefix && routeState.mode === 'locked' && result.verificationStatus === 'verified' && servedModel) {
     updateLockedProbe(resolveLockedModel(routeState), 'ok', '已连通', 0, {
-      routePath: ROUTE_PATH, expectedRevision: routeState.revision, now: clockNow(cfg),
+      routePath: ROUTE_PATH, expectedRevision: routeState.revision, sessionId, now: clockNow(cfg),
     });
   }
   logLine('served via ' + result.label + ' model=' + servedModel + ' in ' + elapsedMs + 'ms tools=' +

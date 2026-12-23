@@ -11,6 +11,11 @@
     const routeModel=routeState.model||'gemini-4-neon';
     const routeSearch=routeState.search!==false;
     const probe=wc.probe||routeState.probe||{};
+    const sessionInfo=routeState.session||{};
+    const sessionBound=Boolean(sessionInfo.bound);
+    const routeIsDefault=routeState.isDefault!==undefined?Boolean(routeState.isDefault):!sessionBound;
+    const scopeLabel=routeError?'':(wc.cid?(sessionBound?'独立绑定':'继承默认'):'全局默认');
+    const noSessionDraft=!routeError&&!wc.cid;
     const timeText=at=>at?new Date(at).toLocaleTimeString('zh-CN',{hour12:false,hour:'2-digit',minute:'2-digit'}):'';
     const modelLabel=id=>{
       const hit=[...(web.models||[]),...(studio.models||[])].find(m=>m.id===id);
@@ -21,6 +26,13 @@
       return String(id||'模型').replace(/^gemini-(?:\d+(?:\.\d+)?-)?/i,'').replace(/-search$/i,'').replace(/[-_]+/g,' ').replace(/\b\w/g,c=>c.toUpperCase());
     };
     const modelMini=id=>id==='gemini-4-hydrogen'?'H2':id==='gemini-helium'?'He':id==='gemini-4-neon'?'Ne':modelLabel(id).slice(0,2);
+    const defaultRoute=routeState.default||{};
+    const defaultName=(()=>{
+      if(!defaultRoute.mode)return '';
+      if(defaultRoute.mode==='native'||defaultRoute.provider==='native')return '反重力原生';
+      return (defaultRoute.provider==='studio'?'Studio · ':'Web · ')+modelLabel(defaultRoute.model)+
+        (defaultRoute.mode==='auto'?'（自动）':'');
+    })();
     const providerName=routeProvider==='studio'?'Studio':routeProvider==='web'?'Web':'原生';
     const lockedStudio=routeMode==='locked'&&routeProvider==='studio';
     const lockedWeb=routeMode==='locked'&&routeProvider==='web';
@@ -78,6 +90,9 @@
     const autoName=lastRoute?.label||(lastRoute?.key==='studio'?'AI Studio':lastRoute?.key==='web'?'Gemini Web':lastRoute?.key==='native'?'反重力原生':'Gemini Web');
     const routeName=routeError||(lockedNative?'反重力原生':routeMode==='locked'?(providerName+' · '+routeLabel+routeWithSearch):autoName);
     const routeTitle=routeModeLabel+' · '+routeName+(routeState.updatedAt?'  '+timeText(routeState.updatedAt):'')+
+      (scopeLabel?'&#10;当前会话：'+scopeLabel:'')+
+      (noSessionDraft?'&#10;未进入具体会话：模型操作将更新全局默认':'')+
+      (defaultName?'&#10;全局默认：'+defaultName:'')+
       (lastRoute?.at?'&#10;最近回复：'+(lastRoute.label||lastRoute.key)+'  '+timeText(lastRoute.at):'')+
       (routeError?'':'&#10;自动接力沿用当前配置中的路由设置');
     const wcMini=routeError?'路由异常':wc.enabled===false?'接力已关':lockedNative?'原生':routeMode==='locked'
@@ -111,6 +126,7 @@
         el.onclick=event=>{
           event.stopPropagation();
           const act=el.getAttribute('data-wc-act');
+          if(act==='set-default'&&el.disabled)return;
           if(act==='toggle-studio'||act==='toggle-web'){
             const isWeb=act==='toggle-web';
             if(isWeb)wcWebCollapsed=!wcWebCollapsed;
@@ -161,16 +177,22 @@
           }
           else if(!routeError){
             const actions={
-              'select-model':'cascadeSelectModel',auto:'cascadeSetAuto',
+              'select-model':'cascadeSelectModel',auto:'cascadeSetAuto','set-default':'cascadeSetDefault',
               probe:'cascadeProbe','toggle-search':'cascadeToggleSearch',
             };
             if(!Object.hasOwn(actions,act))return;
             invokeSidecarAsync({
               action:actions[act],revision:routeState.revision,
+              ...(wc.cid?{cid:wc.cid}:{}),
               provider:el.getAttribute('data-wc-provider'),
               model:el.getAttribute('data-wc-model')||undefined,
             },act==='probe'?40000:5000).then(result=>{
               if(!result?.ok)showToast(result?.error||'接力操作失败，请刷新后重试',true);
+              else if(act==='set-default')showToast(result.alreadyDefault
+                ?(result.message||'已是默认')
+                :(result.message||'已设为默认，仅影响新会话'));
+              else if(!wc.cid&&['select-model','auto','toggle-search'].includes(act))
+                showToast('当前未进入具体会话，已更新全局默认');
             }).catch(()=>showToast('接力操作结果未知，请刷新状态',true));
           }
         };
